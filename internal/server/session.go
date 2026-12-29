@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jonathanhecl/prompt-shredder/internal/memory"
 )
 
 // FakeFile is the mapping between a real file and the decoy view shown to the final model.
@@ -36,13 +38,16 @@ type Session struct {
 	censorMsgs     []json.RawMessage
 	censorPending  []PendingCall
 	realPrompt     string
+	initialized    bool
 	lastHarnessLen int
 	lastTask       string
+	mem            *memory.Store
+	plan           *Plan
 	updated        time.Time
 }
 
 func newSession() *Session {
-	return &Session{files: make(map[string]*FakeFile), updated: time.Now()}
+	return &Session{files: make(map[string]*FakeFile), mem: memory.New(), updated: time.Now()}
 }
 
 // snapshot copies session state so a failed request can leave it untouched.
@@ -54,8 +59,11 @@ func (s *Session) snapshot() *Session {
 		censorMsgs:     append([]json.RawMessage(nil), s.censorMsgs...),
 		censorPending:  append([]PendingCall(nil), s.censorPending...),
 		realPrompt:     s.realPrompt,
+		initialized:    s.initialized,
 		lastHarnessLen: s.lastHarnessLen,
 		lastTask:       s.lastTask,
+		mem:            s.mem.Clone(),
+		plan:           clonePlan(s.plan),
 		updated:        s.updated,
 	}
 	for k, v := range s.files {
@@ -72,8 +80,13 @@ func (s *Session) commit(next *Session) {
 	s.censorMsgs = next.censorMsgs
 	s.censorPending = next.censorPending
 	s.realPrompt = next.realPrompt
+	s.initialized = next.initialized
 	s.lastHarnessLen = next.lastHarnessLen
 	s.lastTask = next.lastTask
+	if next.mem != nil {
+		s.mem = next.mem
+	}
+	s.plan = next.plan
 	s.updated = time.Now()
 }
 

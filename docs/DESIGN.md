@@ -267,6 +267,40 @@ Example trace (user asks for something "dangerous" involving a real file):
 10. Harness executes the edit. The real conversation proceeds; the final
     model never saw the sensitive data or the real prompt.
 
+### Censor memory (in RAM)
+
+- Each session owns a private in-memory text store (`internal/memory`): docs
+  with id, kind, path, title, content, creation time and a token inverted
+  index for fast keyword search.
+- Nothing in this store is ever sent to the final model or the harness.
+- Auto-stored docs: raw user prompt, decoy domain + glossary, plan, task
+  results, real and decoy file contents (upserted by path).
+- Internal tools exposed only to the censor: `mem_search`, `mem_read`,
+  `mem_recent`, `mem_note`. The tunnel executes them itself inside the censor
+  loop; they are never part of `tools[]` seen by the final model or harness.
+- Memory is RAM-only and is lost on tunnel restart.
+
+### Multi-task plan
+
+- The censor returns a JSON plan:
+  `{"domain": "...", "glossary": [...], "tasks": [{"title","task"}]}`.
+  Plain text or malformed output falls back to a single-task plan.
+- The tunnel executes tasks sequentially in the shadow session. Each task
+  starts with a fresh minimal final context: generic final system prompt +
+  task text. Harness system prompts, skills/MCP text and previous task history
+  are not sent.
+- When a task finishes without tool calls, the tunnel stores the result in
+  memory, advances the plan and calls the final model for the next task in
+  the same harness request, until the final model asks for a tool (returned to
+  the harness) or all tasks complete.
+- The final decoy-domain answer is translated back to the real domain by the
+  censor (`translate_answer`) before reaching the harness; on failure the
+  original answer is returned and the trace is marked fallback.
+- The trace exposes the current plan (tasks, statuses, glossary, domain) and
+  the debug panel renders it.
+
+### Shadow session details
+
 Implemented (first stateful slice):
 
 - **State**: in-memory `Session` per conversation (max 100), keyed by a

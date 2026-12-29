@@ -41,6 +41,7 @@ type Trace struct {
 	CensorCalls       []CensorCall `json:"censor_calls,omitempty"`
 	HiddenTools       []string     `json:"hidden_tools,omitempty"`
 	RewrittenUserText string       `json:"rewritten_user_text,omitempty"`
+	Plan              string       `json:"plan,omitempty"`
 	Files             []FakeFile   `json:"files,omitempty"`
 	FinalRequest      string       `json:"final_request,omitempty"`
 	FinalResponse     string       `json:"final_response,omitempty"`

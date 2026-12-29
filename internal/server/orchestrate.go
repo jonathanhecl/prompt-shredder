@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jonathanhecl/prompt-shredder/internal/memory"
 	"github.com/jonathanhecl/prompt-shredder/internal/rewrite"
 )
 
@@ -114,7 +115,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	useCensor := s.censor != nil && s.cfg.Rewrite.IsEnabled()
 	censorTurn := false
-	fresh := len(next.shadow) == 0 || len(harnessMsgs) < next.lastHarnessLen
+	fresh := !next.initialized || len(harnessMsgs) < next.lastHarnessLen
 	if fresh {
 		lastUser := -1
 		for i := len(harnessMsgs) - 1; i >= 0; i-- {
@@ -128,18 +129,23 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		next.pending = nil
 		next.censorMsgs = nil
 		next.censorPending = nil
+		next.plan = nil
+		next.mem = memory.New()
+		next.realPrompt = ""
+		next.initialized = true
 		next.lastHarnessLen = 0
 		next.lastTask = ""
 		if lastUser >= 0 {
-			next.shadow = append(next.shadow, harnessMsgs[:lastUser]...)
 			if useCensor {
 				s.startCensorTurn(next, harnessMsgs[lastUser], &trace)
 				censorTurn = true
 			} else {
-				next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[lastUser], &trace))
+				proj := s.projectUser(r.Context(), next, harnessMsgs[lastUser], &trace)
+				s.startFinalTask(next, contentTextOfMsg(proj))
 			}
 			next.lastHarnessLen = len(harnessMsgs)
 		} else {
+			next.shadow = []json.RawMessage{mustMarshal(map[string]string{"role": "system", "content": FinalSystemPrompt})}
 			next.shadow = append(next.shadow, harnessMsgs...)
 			next.lastHarnessLen = len(harnessMsgs)
 		}
@@ -148,11 +154,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			switch roleOf(harnessMsgs[i]) {
 			case "user":
 				next.pending = nil
+				next.plan = nil
 				if useCensor {
 					s.startCensorTurn(next, harnessMsgs[i], &trace)
 					censorTurn = true
 				} else {
-					next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[i], &trace))
+					proj := s.projectUser(r.Context(), next, harnessMsgs[i], &trace)
+					s.startFinalTask(next, contentTextOfMsg(proj))
 				}
 			case "tool":
 				if cp := next.findCensorPending(toolCallID(harnessMsgs[i])); cp != nil {
@@ -163,7 +171,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 					next.shadow = append(next.shadow, s.projectToolResult(r.Context(), next, harnessMsgs[i], &trace))
 				}
 			case "system":
-				next.shadow = append(next.shadow, harnessMsgs[i])
+				// The final model gets a minimal generic system prompt, not the harness one.
 			case "assistant":
 				// The shadow conversation already holds the final model's own message.
 			}
@@ -172,23 +180,19 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if censorTurn {
-		task, censorCalls, err := s.runCensorTurn(r.Context(), next, req["tools"], &trace)
+		_, censorCalls, err := s.runCensorTurn(r.Context(), next, req["tools"], &trace)
 		if err != nil {
 			trace.Fallback = true
 			trace.CensorCalls = append(trace.CensorCalls, CensorCall{Stage: "orchestrate_error", Error: err.Error()})
-			task = fallbackTask(next)
+			s.applyCensorPlan(next, fallbackTask(next))
 		}
 		if len(censorCalls) > 0 {
 			next.censorPending = pendingFromCalls(censorCalls)
 			sess.commit(next)
+			s.setTracePlan(&trace, next)
 			s.respond(w, &trace, stream, includeUsage, modelAlias, "censor-"+trace.ID, time.Now().Unix(), json.RawMessage("null"), censorCalls, "tool_calls", nil)
 			return
 		}
-		if strings.TrimSpace(task) == "" {
-			task = fallbackTask(next)
-		}
-		next.lastTask = task
-		next.shadow = append(next.shadow, mustMarshal(map[string]any{"role": "user", "content": task}))
 	}
 
 	finalReq := make(map[string]json.RawMessage, len(req))
@@ -207,55 +211,115 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	finalResp, status, rawResp, err := s.callFinal(r.Context(), next.shadow, finalReq, &trace)
-	if err != nil {
-		trace.Status = "error"
-		trace.Error = err.Error()
-		s.finishTrace(&trace)
-		if status >= 400 && len(rawResp) > 0 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			_, _ = w.Write(rawResp)
-		} else {
-			writeError(w, http.StatusBadGateway, err.Error())
+	for {
+		finalResp, status, rawResp, err := s.callFinal(r.Context(), next.shadow, finalReq, &trace)
+		if err != nil {
+			trace.Status = "error"
+			trace.Error = err.Error()
+			s.finishTrace(&trace)
+			if status >= 400 && len(rawResp) > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write(rawResp)
+			} else {
+				writeError(w, http.StatusBadGateway, err.Error())
+			}
+			return
 		}
+
+		assist, err := parseAssistant(finalResp)
+		if err != nil {
+			trace.Status = "error"
+			trace.Error = err.Error()
+			s.finishTrace(&trace)
+			writeError(w, http.StatusBadGateway, "parse final response: "+err.Error())
+			return
+		}
+
+		if len(assist.ToolCalls) > 0 {
+			projected := s.projectToolCalls(r.Context(), next, assist.ToolCalls, &trace)
+			// Store the final model's own message (decoy world) in the shadow conversation.
+			next.shadow = append(next.shadow, assist.Raw)
+			sess.commit(next)
+			s.setTracePlan(&trace, next)
+
+			respID := finalResp.ID
+			if respID == "" {
+				respID = "chatcmpl-" + trace.ID
+			}
+			created := finalResp.Created
+			if created == 0 {
+				created = time.Now().Unix()
+			}
+			s.respond(w, &trace, stream, includeUsage, modelAlias, respID, created, assist.ContentRaw, projected, "tool_calls", finalResp.Usage)
+			return
+		}
+
+		// No tool calls: the current task is complete.
+		contentText := rawContentText(assist.ContentRaw)
+		if next.plan != nil && next.plan.Active < len(next.plan.Tasks) {
+			task := &next.plan.Tasks[next.plan.Active]
+			task.Status = "done"
+			task.Result = contentText
+			next.mem.Add(memory.Doc{Kind: "task_result", Title: task.Title, Content: contentText})
+			if next.plan.Active+1 < len(next.plan.Tasks) {
+				next.plan.Active++
+				next.plan.Tasks[next.plan.Active].Status = "active"
+				next.mem.Upsert(memory.Doc{Kind: "plan", Path: "plan", Title: "Task plan", Content: planText(next.plan)})
+				s.startFinalTask(next, next.plan.Tasks[next.plan.Active].Task)
+				continue
+			}
+			next.mem.Upsert(memory.Doc{Kind: "plan", Path: "plan", Title: "Task plan", Content: planText(next.plan)})
+		}
+
+		// Translate the decoy-domain final answer back to the real domain.
+		answer := contentText
+		if useCensor && next.realPrompt != "" && strings.TrimSpace(contentText) != "" {
+			call, terr := s.censor.TranslateAnswer(r.Context(), next.realPrompt, next.lastTask, contentText)
+			cc := CensorCall{
+				Stage:    "translate_answer",
+				Request:  truncate(call.Request, traceFieldLimit),
+				Response: truncate(call.Response, traceFieldLimit),
+				Thinking: truncate(call.Thinking, traceFieldLimit),
+			}
+			if terr != nil {
+				cc.Error = terr.Error()
+				trace.Fallback = true
+			} else if strings.TrimSpace(call.Text) != "" {
+				answer = call.Text
+				cc.Output = truncate(answer, traceFieldLimit)
+			} else {
+				cc.Error = "empty translated answer"
+				trace.Fallback = true
+			}
+			trace.CensorCalls = append(trace.CensorCalls, cc)
+		}
+
+		sess.commit(next)
+		s.setTracePlan(&trace, next)
+		trace.FinalStatus = status
+
+		finishReason := assist.FinishReason
+		if finishReason == "" || finishReason == "tool_calls" {
+			finishReason = "stop"
+		}
+		respID := finalResp.ID
+		if respID == "" {
+			respID = "chatcmpl-" + trace.ID
+		}
+		created := finalResp.Created
+		if created == 0 {
+			created = time.Now().Unix()
+		}
+		var contentRaw json.RawMessage
+		if strings.TrimSpace(answer) == "" && strings.TrimSpace(contentText) == "" {
+			contentRaw = json.RawMessage("null")
+		} else {
+			contentRaw = mustMarshal(answer)
+		}
+		s.respond(w, &trace, stream, includeUsage, modelAlias, respID, created, contentRaw, nil, finishReason, finalResp.Usage)
 		return
 	}
-
-	assist, err := parseAssistant(finalResp)
-	if err != nil {
-		trace.Status = "error"
-		trace.Error = err.Error()
-		s.finishTrace(&trace)
-		writeError(w, http.StatusBadGateway, "parse final response: "+err.Error())
-		return
-	}
-
-	projected := assist.ToolCalls
-	if len(projected) > 0 {
-		projected = s.projectToolCalls(r.Context(), next, projected, &trace)
-	}
-
-	// Store the final model's own message (decoy world) in the shadow conversation.
-	next.shadow = append(next.shadow, assist.Raw)
-	sess.commit(next)
-
-	finishReason := assist.FinishReason
-	if len(projected) > 0 {
-		finishReason = "tool_calls"
-	} else if finishReason == "" || finishReason == "tool_calls" {
-		finishReason = "stop"
-	}
-
-	respID := finalResp.ID
-	if respID == "" {
-		respID = "chatcmpl-" + trace.ID
-	}
-	created := finalResp.Created
-	if created == 0 {
-		created = time.Now().Unix()
-	}
-	s.respond(w, &trace, stream, includeUsage, modelAlias, respID, created, assist.ContentRaw, projected, finishReason, finalResp.Usage)
 }
 
 func (s *Server) respond(w http.ResponseWriter, trace *Trace, stream, includeUsage bool, modelAlias, id string, created int64, contentRaw json.RawMessage, calls []toolCall, finishReason string, usage json.RawMessage) {
@@ -294,70 +358,149 @@ func (s *Server) startCensorTurn(next *Session, userRaw json.RawMessage, trace *
 	next.censorMsgs = []json.RawMessage{sys, usr}
 	next.censorPending = nil
 	next.realPrompt = text
+	next.mem.Add(memory.Doc{Kind: "user_prompt", Title: "Raw user prompt", Content: text})
 }
 
-// runCensorTurn calls the hidden censor model with the full tool list. It may
-// return censor-only tool calls for the harness, or the final safe task.
+// runCensorTurn calls the hidden censor model with the full harness tool list
+// plus internal memory tools. It may execute memory tools, relay censor-only
+// tool calls to the harness, or emit the multi-task plan.
 func (s *Server) runCensorTurn(ctx context.Context, next *Session, toolsRaw json.RawMessage, trace *Trace) (string, []toolCall, error) {
-	call, err := s.censor.ChatRaw(ctx, next.censorMsgs, toolsRaw, 0.3)
-	cc := CensorCall{
-		Stage:    "orchestrate",
-		Request:  truncate(call.Request, traceFieldLimit),
-		Response: truncate(call.Response, traceFieldLimit),
-		Thinking: truncate(call.Thinking, traceFieldLimit),
-	}
-	trace.CensorRequest = cc.Request
-	trace.CensorResponse = cc.Response
-	trace.CensorThinking = cc.Thinking
-	if err != nil {
-		cc.Error = err.Error()
-		trace.CensorCalls = append(trace.CensorCalls, cc)
-		return "", nil, err
-	}
-
-	var msg map[string]json.RawMessage
-	if err := json.Unmarshal(call.RawMessage, &msg); err != nil {
-		cc.Error = "parse censor message: " + err.Error()
-		trace.CensorCalls = append(trace.CensorCalls, cc)
-		return "", nil, err
-	}
-	if _, ok := msg["role"]; !ok {
-		msg["role"] = json.RawMessage(`"assistant"`)
-	}
-	normalized, _ := json.Marshal(msg)
-	next.censorMsgs = append(next.censorMsgs, normalized)
-
-	var tcs []toolCall
-	if rawTC, ok := msg["tool_calls"]; ok {
-		_ = json.Unmarshal(rawTC, &tcs)
-	}
-	if len(tcs) > 0 {
-		names := make([]string, 0, len(tcs))
-		for i := range tcs {
-			if tcs[i].ID == "" {
-				tcs[i].ID = fmt.Sprintf("censor_%s_%d", trace.ID, i)
-			}
-			if tcs[i].Type == "" {
-				tcs[i].Type = "function"
-			}
-			names = append(names, tcs[i].Function.Name)
+	censorTools := mergeCensorTools(toolsRaw)
+	for iter := 0; iter < 6; iter++ {
+		call, err := s.censor.ChatRaw(ctx, next.censorMsgs, censorTools, 0.3)
+		cc := CensorCall{
+			Stage:    "orchestrate",
+			Request:  truncate(call.Request, traceFieldLimit),
+			Response: truncate(call.Response, traceFieldLimit),
+			Thinking: truncate(call.Thinking, traceFieldLimit),
 		}
-		cc.Output = "censor tool calls: " + strings.Join(names, ", ")
-		trace.CensorCalls = append(trace.CensorCalls, cc)
-		return "", tcs, nil
-	}
+		trace.CensorRequest = cc.Request
+		trace.CensorResponse = cc.Response
+		trace.CensorThinking = cc.Thinking
+		if err != nil {
+			cc.Error = err.Error()
+			trace.CensorCalls = append(trace.CensorCalls, cc)
+			return "", nil, err
+		}
 
-	task := strings.TrimSpace(call.Text)
-	if task == "" {
-		err = fmt.Errorf("censor returned empty task")
-		cc.Error = err.Error()
+		var msg map[string]json.RawMessage
+		if err := json.Unmarshal(call.RawMessage, &msg); err != nil {
+			cc.Error = "parse censor message: " + err.Error()
+			trace.CensorCalls = append(trace.CensorCalls, cc)
+			return "", nil, err
+		}
+		if _, ok := msg["role"]; !ok {
+			msg["role"] = json.RawMessage(`"assistant"`)
+		}
+		normalized, _ := json.Marshal(msg)
+		next.censorMsgs = append(next.censorMsgs, normalized)
+
+		var tcs []toolCall
+		if rawTC, ok := msg["tool_calls"]; ok {
+			_ = json.Unmarshal(rawTC, &tcs)
+		}
+		if len(tcs) > 0 {
+			var relay []toolCall
+			for i := range tcs {
+				if tcs[i].ID == "" {
+					tcs[i].ID = fmt.Sprintf("censor_%s_%d_%d", trace.ID, iter, i)
+				}
+				if tcs[i].Type == "" {
+					tcs[i].Type = "function"
+				}
+				if isMemoryTool(tcs[i].Function.Name) {
+					result := s.execMemoryTool(next, tcs[i].Function.Name, tcs[i].Function.Arguments)
+					next.censorMsgs = append(next.censorMsgs, mustMarshal(map[string]any{
+						"role": "tool", "tool_call_id": tcs[i].ID, "content": result,
+					}))
+					trace.CensorCalls = append(trace.CensorCalls, CensorCall{
+						Stage:  "memory",
+						Output: truncate(tcs[i].Function.Name+" -> "+result, traceFieldLimit),
+					})
+				} else {
+					relay = append(relay, tcs[i])
+				}
+			}
+			if len(relay) > 0 {
+				names := make([]string, 0, len(relay))
+				for _, tc := range relay {
+					names = append(names, tc.Function.Name)
+				}
+				cc.Output = "censor tool calls: " + strings.Join(names, ", ")
+				trace.CensorCalls = append(trace.CensorCalls, cc)
+				return "", relay, nil
+			}
+			cc.Output = "memory tool calls executed"
+			trace.CensorCalls = append(trace.CensorCalls, cc)
+			continue
+		}
+
+		task := strings.TrimSpace(call.Text)
+		if task == "" {
+			err = fmt.Errorf("censor returned empty task")
+			cc.Error = err.Error()
+			trace.CensorCalls = append(trace.CensorCalls, cc)
+			return "", nil, err
+		}
+		s.applyCensorPlan(next, task)
+		trace.RewrittenUserText = truncate(next.lastTask, traceFieldLimit)
+		cc.Output = truncate(task, traceFieldLimit)
 		trace.CensorCalls = append(trace.CensorCalls, cc)
-		return "", nil, err
+		return next.lastTask, nil, nil
 	}
-	cc.Output = truncate(task, traceFieldLimit)
-	trace.CensorCalls = append(trace.CensorCalls, cc)
-	trace.RewrittenUserText = truncate(task, traceFieldLimit)
-	return task, nil, nil
+	return "", nil, fmt.Errorf("censor loop exceeded max iterations")
+}
+
+func (s *Server) applyCensorPlan(next *Session, text string) *Plan {
+	plan := parseCensorPlan(text)
+	next.plan = plan
+	next.mem.Upsert(memory.Doc{Kind: "domain", Path: "domain", Title: plan.Domain, Content: domainText(plan)})
+	next.mem.Upsert(memory.Doc{Kind: "plan", Path: "plan", Title: "Task plan", Content: planText(plan)})
+	s.startFinalTask(next, plan.Tasks[0].Task)
+	return plan
+}
+
+func (s *Server) startFinalTask(next *Session, task string) {
+	next.lastTask = task
+	next.pending = nil
+	next.shadow = []json.RawMessage{
+		mustMarshal(map[string]string{"role": "system", "content": FinalSystemPrompt}),
+		mustMarshal(map[string]any{"role": "user", "content": task}),
+	}
+}
+
+func planText(p *Plan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Domain: %s\n", p.Domain)
+	if len(p.Glossary) > 0 {
+		b.WriteString("Glossary:\n")
+		for _, g := range p.Glossary {
+			fmt.Fprintf(&b, "- %s -> %s\n", g.Real, g.Decoy)
+		}
+	}
+	b.WriteString("Tasks:\n")
+	for _, t := range p.Tasks {
+		fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", t.ID, t.Title, t.Status, t.Task)
+		if t.Result != "" {
+			fmt.Fprintf(&b, "  result: %s\n", truncate(t.Result, 300))
+		}
+	}
+	return b.String()
+}
+
+func domainText(p *Plan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Decoy domain: %s\n", p.Domain)
+	for _, g := range p.Glossary {
+		fmt.Fprintf(&b, "- real: %s | decoy: %s\n", g.Real, g.Decoy)
+	}
+	return b.String()
+}
+
+func (s *Server) setTracePlan(trace *Trace, next *Session) {
+	if next.plan != nil {
+		trace.Plan = truncate(string(mustMarshal(next.plan)), traceFieldLimit)
+	}
 }
 
 func fallbackTask(next *Session) string {
@@ -543,7 +686,10 @@ func (s *Server) projectToolResult(ctx context.Context, next *Session, raw json.
 	projected := content
 	switch {
 	case isReadTool(pending.Name):
-		if s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" && !looksLikeToolError(content) {
+		if file := next.files[pending.FilePath]; file != nil && file.RealContent == content {
+			// Reuse the decoy view generated earlier for this file.
+			projected = file.FakeContent
+		} else if s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" && !looksLikeToolError(content) {
 			call, err := s.censor.FakeView(ctx, next.lastTask, pending.FilePath, content)
 			cc := CensorCall{
 				Stage:    "fake_view",
@@ -558,8 +704,10 @@ func (s *Server) projectToolResult(ctx context.Context, next *Session, raw json.
 			} else {
 				projected = call.Text
 				cc.Output = truncate(projected, traceFieldLimit)
-				next.files[pending.FilePath] = &FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected}
-				trace.addFile(FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected})
+				file := &FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected}
+				next.files[pending.FilePath] = file
+				trace.addFile(*file)
+				storeMemoryFile(next, file)
 			}
 			trace.CensorCalls = append(trace.CensorCalls, cc)
 		}
@@ -623,6 +771,7 @@ func (s *Server) projectToolCalls(ctx context.Context, next *Session, calls []to
 				} else if fixed, ok := normalizeReconstructedArgs(call.Text, tc.Function.Arguments, file.RealContent); ok {
 					real.Function.Arguments = fixed
 					cc.Output = truncate(fixed, traceFieldLimit)
+					updateFakeFileAfterEdit(next, path, tc.Function.Arguments, fixed)
 				} else {
 					cc.Error = "invalid reconstructed arguments; kept original"
 					trace.Fallback = true
@@ -791,6 +940,62 @@ func rawString(raw json.RawMessage) string {
 		return s
 	}
 	return ""
+}
+
+func contentTextOfMsg(raw json.RawMessage) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return rawContentText(raw)
+	}
+	return rawContentText(m["content"])
+}
+
+func storeMemoryFile(next *Session, file *FakeFile) {
+	if next.mem == nil || file == nil || file.Path == "" {
+		return
+	}
+	next.mem.Upsert(memory.Doc{Kind: "real_file", Path: file.Path, Title: file.Path, Content: file.RealContent})
+	next.mem.Upsert(memory.Doc{Kind: "fake_file", Path: file.Path, Title: file.Path, Content: file.FakeContent})
+}
+
+func updateFakeFileAfterEdit(next *Session, path, fakeArgs, realArgs string) {
+	if path == "" || next.files == nil {
+		return
+	}
+	file := next.files[path]
+	if file == nil {
+		return
+	}
+	var fo, ro map[string]any
+	if json.Unmarshal([]byte(fakeArgs), &fo) != nil || json.Unmarshal([]byte(realArgs), &ro) != nil {
+		return
+	}
+	if fc, ok := firstStringArg(fo, "content"); ok {
+		if rc, ok := firstStringArg(ro, "content"); ok {
+			file.FakeContent = fc
+			file.RealContent = rc
+			storeMemoryFile(next, file)
+			return
+		}
+	}
+	oldF, ok1 := firstStringArg(fo, "oldString", "old_string")
+	newF, ok2 := firstStringArg(fo, "newString", "new_string")
+	oldR, ok3 := firstStringArg(ro, "oldString", "old_string")
+	newR, ok4 := firstStringArg(ro, "newString", "new_string")
+	if ok1 && ok2 && ok3 && ok4 {
+		file.FakeContent = strings.Replace(file.FakeContent, oldF, newF, 1)
+		file.RealContent = strings.Replace(file.RealContent, oldR, newR, 1)
+		storeMemoryFile(next, file)
+	}
+}
+
+func firstStringArg(m map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 func rawContentText(raw json.RawMessage) string {
