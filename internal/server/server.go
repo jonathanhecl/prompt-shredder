@@ -326,7 +326,13 @@ func (s *Server) rewriteText(ctx context.Context, text string, build func(string
 	}
 	if newText == text {
 		info.rewritten = text
-		return build(text)
+		raw, berr := build(text)
+		if berr != nil {
+			info.fallback = true
+			info.err = berr
+			return nil, info
+		}
+		return raw, info
 	}
 	info.changed = true
 	info.rewritten = newText

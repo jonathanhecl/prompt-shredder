@@ -97,7 +97,7 @@ OpenCode wiring (consumer side):
       },
       "models": {
         "coder": {
-          "modelID": "upstream-model-id",
+          "modelID": "coder",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "limit": { "context": 200000, "output": 32000 }
         }
@@ -131,6 +131,49 @@ Rewrite target for the MVP: only the last `user` message's text content (string
 or text parts). Everything else is forwarded byte-for-byte after JSON
 round-tripping. Tool result messages are left alone in the MVP; they are the
 next context-control target.
+
+The tunnel always replaces the request's `model` with `final.model`; the
+OpenCode-facing alias only selects the tunnel provider.
+
+## Configuration
+
+Three user-facing inputs, as requested:
+
+1. Tunnel port: `listen` (default `127.0.0.1:8787`).
+2. Censor model: `censor.endpoint`, `censor.model`, `censor.api_key` or
+   `censor.api_key_env`.
+3. Final model: `final.endpoint`, `final.model`, `final.api_key` or
+   `final.api_key_env`.
+
+Example (`config.example.json`):
+
+```json
+{
+  "listen": "127.0.0.1:8787",
+  "censor": {
+    "endpoint": "http://127.0.0.1:11434/v1",
+    "model": "qwen3:8b",
+    "api_key_env": "CENSOR_API_KEY"
+  },
+  "final": {
+    "endpoint": "https://api.example.com/v1",
+    "model": "provider/model-id",
+    "api_key_env": "FINAL_API_KEY"
+  },
+  "rewrite": {
+    "enabled": true,
+    "timeout_seconds": 60,
+    "max_output_ratio": 3
+  },
+  "inspect_file": ""
+}
+```
+
+Endpoints are OpenAI-compatible base URLs including `/v1`; the tunnel appends
+`/chat/completions` and `/models`. API keys may be literal (`api_key`) or read
+from an environment variable (`api_key_env`); the literal wins if both are set.
+The harness only needs a dummy key (or none) because the tunnel authenticates
+to the censor and final endpoints itself.
 
 ## MVP scope (suggested)
 

@@ -14,28 +14,6 @@ import (
 	"github.com/jonathanhecl/prompt-shredder/internal/config"
 )
 
-func newTestServer(t *testing.T, censorHandler, finalHandler http.HandlerFunc) (*httptest.Server, *httptest.Server, *Server) {
-	t.Helper()
-	censor := httptest.NewServer(censorHandler)
-	t.Cleanup(censor.Close)
-	final := httptest.NewServer(finalHandler)
-	t.Cleanup(final.Close)
-
-	cfg := config.Config{
-		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model", APIKey: "censor-key"},
-		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model", APIKey: "final-key"},
-	}
-	if err := cfg.Normalize(); err != nil {
-		t.Fatal(err)
-	}
-	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return censor, final, s
-}
-
 func TestRewritesLastUserAndPreservesStructuredFields(t *testing.T) {
 	var censorAuth string
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
