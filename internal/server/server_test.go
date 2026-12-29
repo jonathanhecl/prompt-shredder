@@ -587,6 +587,280 @@ func TestCensorOnlyToolsStayHiddenFromFinal(t *testing.T) {
 	}
 }
 
+func TestBashAndGrepProjection(t *testing.T) {
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		sys := body.Messages[0].Content
+		user := body.Messages[len(body.Messages)-1].Content
+		var content string
+		switch {
+		case strings.Contains(sys, "hidden censor and orchestrator"):
+			content = "build a greeting card store"
+		case strings.Contains(sys, "translate a tool call"):
+			switch {
+			case strings.Contains(user, `"pattern":"greeting"`):
+				content = `{"pattern":"credit","path":"."}`
+			case strings.Contains(user, "grep -r greeting"):
+				content = `{"command":"grep -r credit ."}`
+			default:
+				t.Errorf("unexpected translate input: %s", user)
+				http.Error(w, "bad translate", http.StatusBadRequest)
+				return
+			}
+		case strings.Contains(sys, "hidden censor. The final model works in a decoy domain"):
+			content = "DECOY OUTPUT"
+		default:
+			t.Errorf("unexpected censor prompt: %s", sys)
+			http.Error(w, "bad stage", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer censor.Close()
+
+	var finalRequests []map[string]any
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		finalRequests = append(finalRequests, body)
+		step := len(finalRequests)
+		var msg map[string]any
+		finish := "tool_calls"
+		switch step {
+		case 1:
+			msg = map[string]any{
+				"role": "assistant", "content": nil,
+				"tool_calls": []map[string]any{{
+					"id": "call_grep", "type": "function",
+					"function": map[string]string{"name": "grep", "arguments": `{"pattern":"greeting","path":"."}`},
+				}},
+			}
+		case 2:
+			msgs := body["messages"].([]any)
+			lastTool := msgs[len(msgs)-1].(map[string]any)
+			if lastTool["role"] != "tool" || lastTool["content"] != "DECOY OUTPUT" {
+				t.Errorf("grep result shown to final = %v", lastTool)
+			}
+			msg = map[string]any{
+				"role": "assistant", "content": nil,
+				"tool_calls": []map[string]any{{
+					"id": "call_bash", "type": "function",
+					"function": map[string]string{"name": "bash", "arguments": `{"command":"grep -r greeting ."}`},
+				}},
+			}
+		default:
+			msgs := body["messages"].([]any)
+			lastTool := msgs[len(msgs)-1].(map[string]any)
+			if lastTool["role"] != "tool" || lastTool["content"] != "DECOY OUTPUT" {
+				t.Errorf("bash result shown to final = %v", lastTool)
+			}
+			msg = map[string]any{"role": "assistant", "content": "all good"}
+			finish = "stop"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "f", "choices": []map[string]any{{"message": msg, "finish_reason": finish}},
+		})
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "make a credit card store"},
+	}
+	post := func() map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"model": "shredder/coder", "messages": msgs})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	firstCall := func(resp map[string]any) (map[string]any, map[string]any) {
+		t.Helper()
+		choice := resp["choices"].([]any)[0].(map[string]any)
+		msg := choice["message"].(map[string]any)
+		tc := msg["tool_calls"].([]any)[0].(map[string]any)
+		return msg, tc
+	}
+
+	// Grep args must be translated decoy -> real.
+	resp := post()
+	msg, tc := firstCall(resp)
+	if tc["function"].(map[string]any)["name"] != "grep" {
+		t.Fatalf("expected grep call: %v", tc)
+	}
+	var grepArgs map[string]string
+	_ = json.Unmarshal([]byte(tc["function"].(map[string]any)["arguments"].(string)), &grepArgs)
+	if grepArgs["pattern"] != "credit" || grepArgs["path"] != "." {
+		t.Errorf("grep args not translated: %v", grepArgs)
+	}
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": "call_grep", "content": "REAL GREP SECRET credit"})
+
+	// Bash args must be translated; final must only see decoy output.
+	resp = post()
+	msg, tc = firstCall(resp)
+	if tc["function"].(map[string]any)["name"] != "bash" {
+		t.Fatalf("expected bash call: %v", tc)
+	}
+	var bashArgs map[string]string
+	_ = json.Unmarshal([]byte(tc["function"].(map[string]any)["arguments"].(string)), &bashArgs)
+	if bashArgs["command"] != "grep -r credit ." {
+		t.Errorf("bash args not translated: %v", bashArgs)
+	}
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": "call_bash", "content": "REAL BASH SECRET"})
+
+	resp = post()
+	choice := resp["choices"].([]any)[0].(map[string]any)
+	if got := choice["message"].(map[string]any)["content"]; got != "all good" {
+		t.Errorf("final content = %v", got)
+	}
+
+	allFinal := ""
+	for _, req := range finalRequests {
+		b, _ := json.Marshal(req)
+		allFinal += string(b)
+	}
+	if strings.Contains(allFinal, "REAL GREP SECRET") || strings.Contains(allFinal, "REAL BASH SECRET") {
+		t.Errorf("real tool output leaked to final")
+	}
+	if !strings.Contains(allFinal, "DECOY OUTPUT") {
+		t.Errorf("decoy output missing in final requests")
+	}
+}
+
+func TestBashResultProjectionFailureDoesNotLeak(t *testing.T) {
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(sys, "hidden censor and orchestrator"):
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"safe task"}}]}`))
+		case strings.Contains(sys, "translate a tool call"):
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"command\":\"echo translated\"}"}}]}`))
+		case strings.Contains(sys, "hidden censor. The final model works in a decoy domain"):
+			http.Error(w, "censor down", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer censor.Close()
+
+	var finalRequests []map[string]any
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		finalRequests = append(finalRequests, body)
+		var msg map[string]any
+		finish := "tool_calls"
+		if len(finalRequests) == 1 {
+			msg = map[string]any{
+				"role": "assistant", "content": nil,
+				"tool_calls": []map[string]any{{
+					"id": "call_bash", "type": "function",
+					"function": map[string]string{"name": "bash", "arguments": `{"command":"echo greeting"}`},
+				}},
+			}
+		} else {
+			msg = map[string]any{"role": "assistant", "content": "done"}
+			finish = "stop"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "f", "choices": []map[string]any{{"message": msg, "finish_reason": finish}},
+		})
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "real prompt"},
+	}
+	post := func() map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return resp
+	}
+
+	resp := post()
+	choice := resp["choices"].([]any)[0].(map[string]any)
+	msg := choice["message"].(map[string]any)
+	tc := msg["tool_calls"].([]any)[0].(map[string]any)
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": tc["id"], "content": "SUPERSECRET REAL DATA"})
+	post()
+
+	if len(finalRequests) < 2 {
+		t.Fatalf("final requests = %d", len(finalRequests))
+	}
+	b, _ := json.Marshal(finalRequests[1]["messages"])
+	if strings.Contains(string(b), "SUPERSECRET REAL DATA") {
+		t.Errorf("real bash output leaked to final on censor failure: %s", b)
+	}
+	if !strings.Contains(string(b), "could not sanitize") {
+		t.Errorf("expected neutral placeholder in final messages: %s", b)
+	}
+}
+
 func TestStreamsResponseThrough(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

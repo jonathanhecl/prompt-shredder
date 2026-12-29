@@ -35,6 +35,7 @@ type Session struct {
 	pending        []PendingCall
 	censorMsgs     []json.RawMessage
 	censorPending  []PendingCall
+	realPrompt     string
 	lastHarnessLen int
 	lastTask       string
 	updated        time.Time
@@ -52,6 +53,7 @@ func (s *Session) snapshot() *Session {
 		pending:        append([]PendingCall(nil), s.pending...),
 		censorMsgs:     append([]json.RawMessage(nil), s.censorMsgs...),
 		censorPending:  append([]PendingCall(nil), s.censorPending...),
+		realPrompt:     s.realPrompt,
 		lastHarnessLen: s.lastHarnessLen,
 		lastTask:       s.lastTask,
 		updated:        s.updated,
@@ -69,6 +71,7 @@ func (s *Session) commit(next *Session) {
 	s.pending = next.pending
 	s.censorMsgs = next.censorMsgs
 	s.censorPending = next.censorPending
+	s.realPrompt = next.realPrompt
 	s.lastHarnessLen = next.lastHarnessLen
 	s.lastTask = next.lastTask
 	s.updated = time.Now()

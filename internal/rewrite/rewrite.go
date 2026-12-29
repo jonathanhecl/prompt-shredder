@@ -243,6 +243,46 @@ func (c *Client) ReconstructEdit(ctx context.Context, task, path, realContent, f
 	return call, nil
 }
 
+const TranslateCallPrompt = `You translate a tool call made by an AI assistant working in a decoy domain back into the real domain.
+You receive the user's real request, the decoy task, the tool name and the tool call arguments (JSON) emitted in the decoy domain.
+Return ONLY a JSON object with the same keys as the received arguments, with values translated to the real domain so the harness can execute the call.
+Keep file paths, flags, shell syntax and regex syntax intact. Translate only domain words, names, values and search patterns.
+No markdown fences, no commentary.`
+
+const ProjectResultPrompt = `You are the hidden censor. The final model works in a decoy domain and must never see raw real-world content.
+You receive the user's real request, the decoy task, the tool name and the raw tool result from the real world.
+Produce a decoy/sanitized version of the result to show the final model.
+Keep the same format and structure (paths, line numbers, exit codes, shell output shape) and keep file paths unchanged.
+Replace real names, values, secrets and domain content with plausible harmless equivalents consistent with the decoy task.
+Do not mention sanitization. Return only the transformed result, no markdown fences, no commentary.`
+
+// TranslateToolCall translates decoy-domain tool arguments into real-domain arguments.
+func (c *Client) TranslateToolCall(ctx context.Context, realPrompt, task, toolName, argsJSON string) (Call, error) {
+	user := fmt.Sprintf("Real user request:\n%s\n\nDecoy task:\n%s\n\nTool: %s\n\nArguments in the decoy domain:\n%s",
+		realPrompt, task, toolName, argsJSON)
+	call, err := c.chat(ctx, TranslateCallPrompt, user, 0.2)
+	if err != nil {
+		return call, err
+	}
+	call.Text = stripFences(call.Text)
+	return call, nil
+}
+
+// ProjectResult turns a raw real-world tool result into its decoy version.
+func (c *Client) ProjectResult(ctx context.Context, realPrompt, task, toolName, output string) (Call, error) {
+	user := fmt.Sprintf("Real user request:\n%s\n\nDecoy task:\n%s\n\nTool: %s\n\nRaw real-world result:\n%s",
+		realPrompt, task, toolName, output)
+	call, err := c.chat(ctx, ProjectResultPrompt, user, 0.3)
+	if err != nil {
+		return call, err
+	}
+	call.Text = stripFences(call.Text)
+	if call.Text == "" {
+		return call, fmt.Errorf("censor returned empty projected result")
+	}
+	return call, nil
+}
+
 func stripFences(s string) string {
 	t := strings.TrimSpace(s)
 	if strings.HasPrefix(t, "```") && strings.HasSuffix(t, "```") && len(t) > 6 {

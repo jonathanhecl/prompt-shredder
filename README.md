@@ -7,7 +7,7 @@ tool calls before they reach the harness. The tunnel keeps a shadow session
 with the final model so it never sees the real prompt or real files.
 
 Status: stateful OpenAI-compatible MVP with hidden censor orchestration,
-read/edit tool projection, tool visibility filtering, shadow sessions and
+read/edit/bash/grep projection, tool visibility filtering, shadow sessions and
 debug web panel.
 
 See [docs/DESIGN.md](docs/DESIGN.md).

@@ -286,6 +286,15 @@ Implemented (first stateful slice):
     real file; tunnel validates same keys, forces path unchanged, and requires
     `oldString` to exist in the real file; otherwise falls back to original
     args and marks the trace).
+  - bash/grep tool call -> `translate_call` (censor translates decoy-domain
+    arguments such as search patterns and commands into the real domain; keys
+    and paths are validated/forced unchanged; on failure original args are
+    kept).
+  - bash/grep tool result -> `project_result` (censor turns raw real output
+    into decoy output before it reaches the final model). On censor failure the
+    final model receives a neutral placeholder, never the raw output.
+  - read tool result `fake_view` failure also yields a neutral placeholder
+    instead of the real file content.
 - **Tool calls** keep the final model's IDs and names; the harness receives
   reconstructed arguments. Pending calls are tracked by ID until the harness
   returns their tool result.
@@ -301,8 +310,12 @@ Known gaps / next iterations:
 
 - Paths are currently identical in both worlds (only content is decoyed); fake
   filenames would need a path mapping in both directions.
-- Only read/edit/write-style tools are projected. `bash`, `glob`, `grep`, web
-  tools and others pass through unmasked; their outputs are not decoyed.
+- Projected tools: read, edit/write, bash and grep. `glob`, `list`, web tools,
+  `todowrite` and others pass through unprojected; their outputs are not
+  decoyed.
+- bash file mutations done inside the shell command (redirects, sed -i, etc.)
+  are not reconstructed at content level; only command args translation and
+  result projection apply.
 - User prompt splitting into multiple innocuous tasks/plan is still a single
   task, not a plan executor.
 - User messages containing non-text parts (images, attachments) are reduced to

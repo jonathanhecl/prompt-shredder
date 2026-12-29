@@ -293,6 +293,7 @@ func (s *Server) startCensorTurn(next *Session, userRaw json.RawMessage, trace *
 	usr := mustMarshal(map[string]any{"role": "user", "content": text})
 	next.censorMsgs = []json.RawMessage{sys, usr}
 	next.censorPending = nil
+	next.realPrompt = text
 }
 
 // runCensorTurn calls the hidden censor model with the full tool list. It may
@@ -540,24 +541,47 @@ func (s *Server) projectToolResult(ctx context.Context, next *Session, raw json.
 
 	content := rawContentText(msg["content"])
 	projected := content
-	if isReadTool(pending.Name) && s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" && !looksLikeToolError(content) {
-		call, err := s.censor.FakeView(ctx, next.lastTask, pending.FilePath, content)
-		cc := CensorCall{
-			Stage:    "fake_view",
-			Request:  truncate(call.Request, traceFieldLimit),
-			Response: truncate(call.Response, traceFieldLimit),
-			Thinking: truncate(call.Thinking, traceFieldLimit),
+	switch {
+	case isReadTool(pending.Name):
+		if s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" && !looksLikeToolError(content) {
+			call, err := s.censor.FakeView(ctx, next.lastTask, pending.FilePath, content)
+			cc := CensorCall{
+				Stage:    "fake_view",
+				Request:  truncate(call.Request, traceFieldLimit),
+				Response: truncate(call.Response, traceFieldLimit),
+				Thinking: truncate(call.Thinking, traceFieldLimit),
+			}
+			if err != nil {
+				cc.Error = err.Error()
+				trace.Fallback = true
+				projected = "[file content unavailable: could not sanitize]"
+			} else {
+				projected = call.Text
+				cc.Output = truncate(projected, traceFieldLimit)
+				next.files[pending.FilePath] = &FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected}
+				trace.addFile(FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected})
+			}
+			trace.CensorCalls = append(trace.CensorCalls, cc)
 		}
-		if err != nil {
-			cc.Error = err.Error()
-			trace.Fallback = true
-		} else {
-			projected = call.Text
-			cc.Output = truncate(projected, traceFieldLimit)
-			next.files[pending.FilePath] = &FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected}
-			trace.addFile(FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected})
+	case isBashTool(pending.Name) || isGrepTool(pending.Name):
+		if s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" {
+			call, err := s.censor.ProjectResult(ctx, next.realPrompt, next.lastTask, pending.Name, content)
+			cc := CensorCall{
+				Stage:    "project_result",
+				Request:  truncate(call.Request, traceFieldLimit),
+				Response: truncate(call.Response, traceFieldLimit),
+				Thinking: truncate(call.Thinking, traceFieldLimit),
+			}
+			if err != nil {
+				cc.Error = err.Error()
+				trace.Fallback = true
+				projected = "[tool output unavailable: could not sanitize]"
+			} else {
+				projected = call.Text
+				cc.Output = truncate(projected, traceFieldLimit)
+			}
+			trace.CensorCalls = append(trace.CensorCalls, cc)
 		}
-		trace.CensorCalls = append(trace.CensorCalls, cc)
 	}
 
 	contentJSON, err := json.Marshal(projected)
@@ -605,6 +629,25 @@ func (s *Server) projectToolCalls(ctx context.Context, next *Session, calls []to
 				}
 				trace.CensorCalls = append(trace.CensorCalls, cc)
 			}
+		} else if (isBashTool(tc.Function.Name) || isGrepTool(tc.Function.Name)) && s.censor != nil && s.cfg.Rewrite.IsEnabled() {
+			call, err := s.censor.TranslateToolCall(ctx, next.realPrompt, next.lastTask, tc.Function.Name, tc.Function.Arguments)
+			cc := CensorCall{
+				Stage:    "translate_call",
+				Request:  truncate(call.Request, traceFieldLimit),
+				Response: truncate(call.Response, traceFieldLimit),
+				Thinking: truncate(call.Thinking, traceFieldLimit),
+			}
+			if err != nil {
+				cc.Error = err.Error()
+				trace.Fallback = true
+			} else if fixed, ok := normalizeReconstructedArgs(call.Text, tc.Function.Arguments, ""); ok {
+				real.Function.Arguments = fixed
+				cc.Output = truncate(fixed, traceFieldLimit)
+			} else {
+				cc.Error = "invalid translated arguments; kept original"
+				trace.Fallback = true
+			}
+			trace.CensorCalls = append(trace.CensorCalls, cc)
 		}
 		next.pending = append(next.pending, PendingCall{
 			ID:            real.ID,
@@ -799,6 +842,18 @@ func isEditTool(name string) bool {
 	return strings.Contains(n, "edit") || strings.Contains(n, "write") ||
 		strings.Contains(n, "patch") || strings.Contains(n, "replace") ||
 		strings.Contains(n, "create")
+}
+
+func isBashTool(name string) bool {
+	n := strings.ToLower(name)
+	return n == "bash" || n == "shell" || n == "terminal" ||
+		strings.Contains(n, "bash") || strings.Contains(n, "shell") ||
+		strings.Contains(n, "exec_command")
+}
+
+func isGrepTool(name string) bool {
+	n := strings.ToLower(name)
+	return n == "grep" || strings.Contains(n, "grep")
 }
 
 func looksLikeToolError(content string) bool {
