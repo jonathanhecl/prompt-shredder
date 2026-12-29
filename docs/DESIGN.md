@@ -175,6 +175,31 @@ from an environment variable (`api_key_env`); the literal wins if both are set.
 The harness only needs a dummy key (or none) because the tunnel authenticates
 to the censor and final endpoints itself.
 
+## Request lifecycle and debug panel
+
+Current MVP flow per harness request:
+
+1. Harness sends the request to the tunnel (it only ever talks to the tunnel).
+2. Tunnel calls the censor (intermediate) model with the last user message and
+   gets back a rewritten version. The censor's `reasoning_content` /
+   `reasoning` / `reasoning_text` (if any) is captured for debugging and never
+   forwarded to the harness.
+3. Tunnel sends the rebuilt request (rewritten user text, original tools,
+   final.model) to the final model and streams its response back to the
+   harness.
+4. The whole exchange is recorded in memory (last 200 requests) and exposed on
+   the tunnel's own web panel: `http://<listen>/`.
+
+The panel shows, per request: the raw harness request, the original vs
+rewritten user text, the censor request/response and hidden thinking, the
+final request/response, and the response delivered to the harness. API:
+`GET /api/traces`, `GET /api/traces/{id}`, `DELETE /api/traces`.
+
+Next iteration (hidden censor orchestration): let the censor model also
+post-process or validate the final response, or run an internal multi-step
+loop with the final model, before returning a single harness-shaped response
+(content or tool_calls). Streaming and tool deltas must stay intact.
+
 ## MVP scope (suggested)
 
 1. OpenAI Chat Completions only: `POST /v1/chat/completions` and optionally

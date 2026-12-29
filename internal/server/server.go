@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,14 @@ import (
 	"github.com/jonathanhecl/prompt-shredder/internal/rewrite"
 )
 
-const maxRequestBody = 64 << 20
+const (
+	maxRequestBody   = 64 << 20
+	traceFieldLimit  = 1 << 20
+	maxInspectString = 64 << 10
+)
+
+//go:embed web/index.html
+var indexHTML []byte
 
 // Server is the HTTP tunnel between an OpenAI-compatible harness and the final model.
 type Server struct {
@@ -27,6 +35,7 @@ type Server struct {
 	censor    *rewrite.Client
 	finalHTTP *http.Client
 	log       *slog.Logger
+	traces    *TraceStore
 
 	inspectMu   sync.Mutex
 	inspectFile *os.File
@@ -41,6 +50,7 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 		cfg:       cfg,
 		log:       logger,
 		finalHTTP: &http.Client{},
+		traces:    NewTraceStore(200),
 	}
 	if cfg.Rewrite.IsEnabled() {
 		s.censor = rewrite.New(cfg.Censor.Endpoint, cfg.Censor.Model, cfg.Censor.Key(), cfg.Rewrite.Timeout(), cfg.Rewrite.MaxRatio())
@@ -74,10 +84,38 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /api/traces", s.handleTraceList)
+	mux.HandleFunc("DELETE /api/traces", s.handleTraceClear)
+	mux.HandleFunc("GET /api/traces/{id}", s.handleTraceGet)
 	return mux
 }
 
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(indexHTML)
+}
+
+func (s *Server) handleTraceList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"traces": s.traces.List()})
+}
+
+func (s *Server) handleTraceGet(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.traces.Get(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "trace not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleTraceClear(w http.ResponseWriter, r *http.Request) {
+	s.traces.Clear()
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	body, err := readRequestBody(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -90,17 +128,40 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trace := Trace{
+		ID:             newTraceID(),
+		StartedAt:      started,
+		Status:         "in_progress",
+		Model:          s.cfg.Final.Model,
+		CensorEnabled:  s.cfg.Rewrite.IsEnabled(),
+		CensorModel:    s.cfg.Censor.Model,
+		HarnessRequest: truncate(string(body), traceFieldLimit),
+	}
+	if raw, ok := req["stream"]; ok {
+		_ = json.Unmarshal(raw, &trace.Stream)
+	}
+	s.traces.Put(trace)
+
 	if msgsRaw, ok := req["messages"]; ok {
-		newMsgs, err := s.rewriteMessages(r.Context(), msgsRaw)
+		newMsgs, info, err := s.rewriteMessages(r.Context(), msgsRaw)
 		if err != nil {
 			s.log.Warn("rewrite failed, forwarding original", "error", err)
 		} else {
 			req["messages"] = newMsgs
 		}
+		trace.OriginalUserText = info.original
+		trace.RewrittenUserText = info.rewritten
+		trace.CensorRequest = truncate(info.censorRequest, traceFieldLimit)
+		trace.CensorResponse = truncate(info.censorResponse, traceFieldLimit)
+		trace.CensorThinking = truncate(info.thinking, traceFieldLimit)
+		trace.Fallback = info.fallback
 	}
 
 	modelRaw, err := json.Marshal(s.cfg.Final.Model)
 	if err != nil {
+		trace.Status = "error"
+		trace.Error = err.Error()
+		s.finishTrace(&trace)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -108,23 +169,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	out, err := json.Marshal(req)
 	if err != nil {
+		trace.Status = "error"
+		trace.Error = err.Error()
+		s.finishTrace(&trace)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.forward(w, r, http.MethodPost, "/chat/completions", out)
+	trace.FinalRequest = truncate(string(out), traceFieldLimit)
+	s.traces.Put(trace)
+
+	s.forward(w, r, http.MethodPost, "/chat/completions", out, &trace)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	s.forward(w, r, http.MethodGet, "/models", nil)
+	s.forward(w, r, http.MethodGet, "/models", nil, nil)
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, method, path string, body []byte) {
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, method, path string, body []byte, trace *Trace) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(r.Context(), method, s.cfg.Final.Endpoint+path, reader)
 	if err != nil {
+		if trace != nil {
+			trace.Status = "error"
+			trace.Error = err.Error()
+			s.finishTrace(trace)
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -138,14 +210,32 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, method, path st
 	resp, err := s.finalHTTP.Do(req)
 	if err != nil {
 		s.log.Error("upstream request failed", "error", err)
+		if trace != nil {
+			trace.Status = "error"
+			trace.Error = "upstream request failed: " + err.Error()
+			s.finishTrace(trace)
+		}
 		writeError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()
-	copyResponse(w, resp)
+
+	captured := copyResponse(w, resp)
+	if trace != nil {
+		trace.FinalStatus = resp.StatusCode
+		trace.FinalResponse = truncate(captured, traceFieldLimit)
+		trace.HarnessResponse = truncate(captured, traceFieldLimit)
+		trace.Status = "done"
+		s.finishTrace(trace)
+	}
 }
 
-func copyResponse(w http.ResponseWriter, resp *http.Response) {
+func (s *Server) finishTrace(trace *Trace) {
+	trace.DurationMS = time.Since(trace.StartedAt).Milliseconds()
+	s.traces.Put(*trace)
+}
+
+func copyResponse(w http.ResponseWriter, resp *http.Response) string {
 	for _, h := range []string{"Content-Type", "Cache-Control"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
@@ -154,26 +244,37 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) {
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
+	var capture strings.Builder
+	captured := 0
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			if captured < traceFieldLimit {
+				take := n
+				if captured+take > traceFieldLimit {
+					take = traceFieldLimit - captured
+				}
+				capture.Write(buf[:take])
+				captured += take
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
+				break
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
 		}
 		if err != nil {
-			return
+			break
 		}
 	}
+	return capture.String()
 }
 
-func (s *Server) rewriteMessages(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+func (s *Server) rewriteMessages(ctx context.Context, raw json.RawMessage) (json.RawMessage, rewriteInfo, error) {
 	var msgs []json.RawMessage
 	if err := json.Unmarshal(raw, &msgs); err != nil {
-		return raw, fmt.Errorf("messages is not an array: %w", err)
+		return raw, rewriteInfo{}, fmt.Errorf("messages is not an array: %w", err)
 	}
 	target := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -186,35 +287,35 @@ func (s *Server) rewriteMessages(ctx context.Context, raw json.RawMessage) (json
 		}
 	}
 	if target < 0 {
-		return raw, nil
+		return raw, rewriteInfo{}, nil
 	}
 
 	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(msgs[target], &msg); err != nil {
-		return raw, fmt.Errorf("parse user message: %w", err)
+		return raw, rewriteInfo{}, fmt.Errorf("parse user message: %w", err)
 	}
 	contentRaw, ok := msg["content"]
 	if !ok {
-		return raw, nil
+		return raw, rewriteInfo{}, nil
 	}
 
 	newContent, info := s.rewriteContent(ctx, contentRaw)
 	if !info.attempted {
-		return raw, nil
+		return raw, info, nil
 	}
 	s.writeInspect(info)
 
 	msg["content"] = newContent
 	newMsg, err := json.Marshal(msg)
 	if err != nil {
-		return raw, err
+		return raw, info, err
 	}
 	msgs[target] = newMsg
 	out, err := json.Marshal(msgs)
 	if err != nil {
-		return raw, err
+		return raw, info, err
 	}
-	return out, nil
+	return out, info, nil
 }
 
 type rewriteInfo struct {
@@ -223,7 +324,11 @@ type rewriteInfo struct {
 	fallback  bool
 	original  string
 	rewritten string
-	err       error
+	thinking  string
+
+	censorRequest  string
+	censorResponse string
+	err            error
 }
 
 func (s *Server) rewriteContent(ctx context.Context, contentRaw json.RawMessage) (json.RawMessage, rewriteInfo) {
@@ -264,16 +369,16 @@ func (s *Server) rewriteContent(ctx context.Context, contentRaw json.RawMessage)
 		return contentRaw, rewriteInfo{}
 	}
 
-	rewritten, info := s.rewriteText(ctx, strings.Join(texts, "\n\n"), func(newText string) (json.RawMessage, error) {
+	joined := strings.Join(texts, "\n\n")
+	rewritten, info := s.rewriteText(ctx, joined, func(newText string) (json.RawMessage, error) {
 		return json.Marshal(newText)
 	})
 	if !info.attempted {
 		return contentRaw, info
 	}
-	info.original = strings.Join(texts, "\n\n")
+	info.original = joined
 	if info.fallback {
-		info.rewritten = info.original
-		// Keep original parts untouched when the censor fails.
+		info.rewritten = joined
 		return contentRaw, info
 	}
 	var newText string
@@ -317,13 +422,17 @@ func (s *Server) rewriteText(ctx context.Context, text string, build func(string
 		info.attempted = false
 		return nil, info
 	}
-	newText, err := s.censor.Rewrite(ctx, text)
+	call, err := s.censor.Rewrite(ctx, text)
+	info.censorRequest = call.Request
+	info.censorResponse = call.Response
+	info.thinking = call.Thinking
 	if err != nil {
 		info.fallback = true
 		info.err = err
 		info.rewritten = text
 		return nil, info
 	}
+	newText := call.Text
 	if newText == text {
 		info.rewritten = text
 		raw, berr := build(text)
@@ -356,9 +465,6 @@ type inspectEntry struct {
 }
 
 func (s *Server) writeInspect(info rewriteInfo) {
-	if info.err != nil && !info.fallback {
-		s.log.Warn("censor error", "error", info.err)
-	}
 	if info.fallback {
 		s.log.Warn("censor failed, forwarding original", "error", info.err)
 	}
@@ -369,8 +475,8 @@ func (s *Server) writeInspect(info rewriteInfo) {
 		Time:      time.Now().Format(time.RFC3339),
 		Changed:   info.changed,
 		Fallback:  info.fallback,
-		Original:  truncate(info.original, 64<<10),
-		Rewritten: truncate(info.rewritten, 64<<10),
+		Original:  truncate(info.original, maxInspectString),
+		Rewritten: truncate(info.rewritten, maxInspectString),
 	}
 	if info.err != nil {
 		entry.Error = info.err.Error()
@@ -415,10 +521,14 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 	return body, nil
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
 		"error": map[string]string{
 			"message": msg,
 			"type":    "prompt_shredder_error",

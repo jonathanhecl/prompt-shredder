@@ -165,6 +165,77 @@ func TestFallsBackToOriginalOnCensorFailure(t *testing.T) {
 	}
 }
 
+func TestTraceCapturesHiddenCensorThinking(t *testing.T) {
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"safe rewritten","reasoning_content":"secret censor thoughts"}}]}`))
+	}))
+	defer censor.Close()
+
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"final answer"}}]}`))
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"raw uncensored prompt"}]}`))
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "secret censor thoughts") {
+		t.Errorf("censor thinking leaked to harness response: %s", rec.Body.String())
+	}
+
+	listRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/traces", nil))
+	var list struct {
+		Traces []TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Traces) != 1 {
+		t.Fatalf("trace count = %d", len(list.Traces))
+	}
+	if list.Traces[0].Status != "done" {
+		t.Errorf("status = %q", list.Traces[0].Status)
+	}
+
+	detailRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(detailRec, httptest.NewRequest(http.MethodGet, "/api/traces/"+list.Traces[0].ID, nil))
+	var tr Trace
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if tr.OriginalUserText != "raw uncensored prompt" || tr.RewrittenUserText != "safe rewritten" {
+		t.Errorf("texts = %q -> %q", tr.OriginalUserText, tr.RewrittenUserText)
+	}
+	if tr.CensorThinking != "secret censor thoughts" {
+		t.Errorf("censor thinking = %q", tr.CensorThinking)
+	}
+	if !strings.Contains(tr.FinalRequest, "safe rewritten") || strings.Contains(tr.FinalRequest, "raw uncensored prompt") {
+		t.Errorf("final request = %s", tr.FinalRequest)
+	}
+	if tr.HarnessResponse != rec.Body.String() {
+		t.Errorf("harness response mismatch")
+	}
+}
+
 func TestStreamsResponseThrough(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

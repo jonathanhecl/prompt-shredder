@@ -61,7 +61,10 @@ type chatMessage struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ReasoningText    string `json:"reasoning_text"`
 		} `json:"message"`
 	} `json:"choices"`
 	Error *struct {
@@ -69,10 +72,19 @@ type chatResponse struct {
 	} `json:"error,omitempty"`
 }
 
+// Call is the full record of one censor model exchange, useful for the debug UI.
+type Call struct {
+	Request  string
+	Response string
+	Text     string
+	Thinking string
+}
+
 // Rewrite sends text through the censor model and validates the result.
-func (c *Client) Rewrite(ctx context.Context, text string) (string, error) {
+func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
+	var call Call
 	if strings.TrimSpace(text) == "" {
-		return text, nil
+		return call, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
@@ -87,12 +99,13 @@ func (c *Client) Rewrite(ctx context.Context, text string) (string, error) {
 		Stream:      false,
 	})
 	if err != nil {
-		return "", err
+		return call, err
 	}
+	call.Request = string(body)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return call, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -101,40 +114,52 @@ func (c *Client) Rewrite(ctx context.Context, text string) (string, error) {
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("censor request: %w", err)
+		return call, fmt.Errorf("censor request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", fmt.Errorf("read censor response: %w", err)
+		return call, fmt.Errorf("read censor response: %w", err)
 	}
+	call.Response = string(raw)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("censor status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return call, fmt.Errorf("censor status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var out chatResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("parse censor response: %w", err)
+		return call, fmt.Errorf("parse censor response: %w", err)
 	}
 	if out.Error != nil && out.Error.Message != "" {
-		return "", fmt.Errorf("censor error: %s", out.Error.Message)
+		return call, fmt.Errorf("censor error: %s", out.Error.Message)
 	}
 	if len(out.Choices) == 0 {
-		return "", fmt.Errorf("censor returned no choices")
+		return call, fmt.Errorf("censor returned no choices")
 	}
 
-	rewritten := strings.TrimSpace(out.Choices[0].Message.Content)
-	if rewritten == "" {
-		return "", fmt.Errorf("censor returned empty content")
+	msg := out.Choices[0].Message
+	call.Thinking = firstNonEmpty(msg.ReasoningContent, msg.Reasoning, msg.ReasoningText)
+	call.Text = strings.TrimSpace(msg.Content)
+	if call.Text == "" {
+		return call, fmt.Errorf("censor returned empty content")
 	}
 
 	maxLen := int(float64(len(text))*c.MaxRatio) + 256
 	if maxLen < 1024 {
 		maxLen = 1024
 	}
-	if len(rewritten) > maxLen {
-		return "", fmt.Errorf("censor output too long: %d > %d bytes", len(rewritten), maxLen)
+	if len(call.Text) > maxLen {
+		return call, fmt.Errorf("censor output too long: %d > %d bytes", len(call.Text), maxLen)
 	}
-	return rewritten, nil
+	return call, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
