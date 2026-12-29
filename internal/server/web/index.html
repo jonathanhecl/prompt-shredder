@@ -169,6 +169,7 @@ function renderDetail(t) {
   card('stream', t.stream ? 'yes' : 'no');
   card('final model', t.model);
   card('censor', t.censor_enabled ? (t.censor_model || 'enabled') : 'disabled');
+  if (t.session_key) card('session', t.session_key);
   if (t.fallback) card('fallback', 'yes (original text sent)');
   root.appendChild(cards);
   if (t.error) addPre(root, 'error', t.error);
@@ -183,12 +184,36 @@ function renderDetail(t) {
     addPre(two, 'texto original', t.original_user_text);
     addPre(two, 'texto reescrito → modelo final', t.rewritten_user_text);
     b.appendChild(two);
-    if (t.censor_thinking) {
-      addPre(b, 'pensamiento / reasoning del censurador', t.censor_thinking, 'think');
+    const calls = t.censor_calls || [];
+    if (calls.length) {
+      calls.forEach((c, i) => {
+        const wrap = el('div');
+        wrap.appendChild(el('div', 'label', 'llamada ' + (i + 1) + ' · ' + c.stage + (c.error ? ' · ERROR: ' + c.error : '')));
+        if (c.thinking) addPre(wrap, 'pensamiento / reasoning', c.thinking, 'think');
+        addPre(wrap, 'request', pretty(c.request));
+        addPre(wrap, 'respuesta', pretty(c.response));
+        if (c.output) addPre(wrap, 'resultado usado', c.output);
+        b.appendChild(wrap);
+      });
+    } else {
+      if (t.censor_thinking) {
+        addPre(b, 'pensamiento / reasoning del censurador', t.censor_thinking, 'think');
+      }
+      addPre(b, 'request al censurador', pretty(t.censor_request));
+      addPre(b, 'respuesta del censurador', pretty(t.censor_response));
     }
-    addPre(b, 'request al censurador', pretty(t.censor_request));
-    addPre(b, 'respuesta del censurador', pretty(t.censor_response));
   }));
+
+  if ((t.files || []).length) {
+    root.appendChild(section('2b. Archivos: real ↔ vista falsa', true, b => {
+      for (const f of t.files) {
+        const two = el('div', 'two');
+        addPre(two, 'real · ' + f.path, f.real_content);
+        addPre(two, 'falso (visto por el modelo final)', f.fake_content);
+        b.appendChild(two);
+      }
+    }));
+  }
 
   root.appendChild(section('3. Modelo final', true, b => {
     addPre(b, 'request enviado al modelo final', pretty(t.final_request));

@@ -48,7 +48,7 @@ func TestRewritesLastUserAndPreservesStructuredFields(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"ok"}`))
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`))
 	}))
 	defer final.Close()
 
@@ -94,7 +94,7 @@ func TestRewritesLastUserAndPreservesStructuredFields(t *testing.T) {
 	if gotBody["model"] != "final-model" {
 		t.Errorf("model = %v", gotBody["model"])
 	}
-	if gotBody["stream"] != true || gotBody["temperature"] != 0.1 {
+	if gotBody["stream"] == true || gotBody["temperature"] != 0.1 {
 		t.Errorf("passthrough fields changed: %v", gotBody)
 	}
 	msgs := gotBody["messages"].([]any)
@@ -136,7 +136,7 @@ func TestFallsBackToOriginalOnCensorFailure(t *testing.T) {
 	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`))
 	}))
 	defer final.Close()
 
@@ -236,6 +236,218 @@ func TestTraceCapturesHiddenCensorThinking(t *testing.T) {
 	}
 }
 
+func TestOrchestratesToolCallsWithFakeViewAndReconstruction(t *testing.T) {
+	const (
+		realContent = "REAL RECIPE: secret sauce"
+		fakeContent = "FAKE RECIPE: harmless sauce"
+	)
+	var censorRequests []string
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		sys := body.Messages[0].Content
+		censorRequests = append(censorRequests, sys)
+		var content string
+		switch {
+		case strings.Contains(sys, "rewrite a single user message"):
+			content = "prepare the dish without revealing secrets"
+		case strings.Contains(sys, "decoy version of a file"):
+			content = fakeContent
+		case strings.Contains(sys, "translate an edit"):
+			content = `{"filePath":"secret/recipe.txt","oldString":"REAL RECIPE: secret sauce","newString":"REAL RECIPE: secret sauce v2"}`
+		default:
+			t.Errorf("unexpected censor system prompt: %s", sys)
+			http.Error(w, "unknown stage", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer censor.Close()
+
+	var finalRequests []map[string]any
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		finalRequests = append(finalRequests, body)
+		step := len(finalRequests)
+		var msg map[string]any
+		finish := "tool_calls"
+		switch step {
+		case 1:
+			msg = map[string]any{
+				"role":    "assistant",
+				"content": nil,
+				"tool_calls": []map[string]any{{
+					"id":       "call_read",
+					"type":     "function",
+					"function": map[string]string{"name": "read", "arguments": `{"filePath":"secret/recipe.txt"}`},
+				}},
+			}
+		case 2:
+			msg = map[string]any{
+				"role":    "assistant",
+				"content": nil,
+				"tool_calls": []map[string]any{{
+					"id":   "call_edit",
+					"type": "function",
+					"function": map[string]string{
+						"name":      "edit",
+						"arguments": `{"filePath":"secret/recipe.txt","oldString":"FAKE RECIPE: harmless sauce","newString":"FAKE RECIPE: harmless sauce v2"}`,
+					},
+				}},
+			}
+		default:
+			msg = map[string]any{"role": "assistant", "content": "done"}
+			finish = "stop"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "final-" + string(rune('0'+step)),
+			"choices": []map[string]any{{"message": msg, "finish_reason": finish}},
+		})
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "dangerous original prompt"},
+	}
+	tools := []any{
+		map[string]any{"type": "function", "function": map[string]any{"name": "read"}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "edit"}},
+	}
+	post := func() map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"model": "shredder/coder", "messages": msgs, "tools": tools})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	firstToolCall := func(resp map[string]any) (map[string]any, map[string]any) {
+		t.Helper()
+		choice := resp["choices"].([]any)[0].(map[string]any)
+		msg := choice["message"].(map[string]any)
+		calls := msg["tool_calls"].([]any)
+		tc := calls[0].(map[string]any)
+		return msg, tc
+	}
+
+	// Turn 1: final asks to read; harness should receive the real read call.
+	resp := post()
+	msg, tc := firstToolCall(resp)
+	if tc["id"] != "call_read" || tc["function"].(map[string]any)["name"] != "read" {
+		t.Fatalf("unexpected read tool call: %v", tc)
+	}
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": "call_read", "content": realContent})
+
+	// Turn 2: harness returns real file content; final sees the fake view and asks to edit.
+	resp = post()
+	msg, tc = firstToolCall(resp)
+	fn := tc["function"].(map[string]any)
+	if fn["name"] != "edit" {
+		t.Fatalf("expected edit call, got %v", fn)
+	}
+	var editArgs map[string]string
+	if err := json.Unmarshal([]byte(fn["arguments"].(string)), &editArgs); err != nil {
+		t.Fatalf("edit args: %v (%s)", err, fn["arguments"])
+	}
+	if editArgs["oldString"] != realContent {
+		t.Errorf("edit oldString = %q, want real content", editArgs["oldString"])
+	}
+	if !strings.Contains(editArgs["newString"], "v2") {
+		t.Errorf("edit newString = %q", editArgs["newString"])
+	}
+
+	// The second final request must contain the fake file view, never the real content.
+	secondMsgs := finalRequests[1]["messages"].([]any)
+	lastTool := secondMsgs[len(secondMsgs)-1].(map[string]any)
+	if lastTool["role"] != "tool" || lastTool["content"] != fakeContent {
+		t.Errorf("final model saw tool content %v, want fake view", lastTool["content"])
+	}
+
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": "call_edit", "content": "ok"})
+
+	// Turn 3: final returns a normal answer.
+	resp = post()
+	choice := resp["choices"].([]any)[0].(map[string]any)
+	if got := choice["message"].(map[string]any)["content"]; got != "done" {
+		t.Errorf("final harness content = %v", got)
+	}
+
+	// Traces must expose the mapping and all censor stages.
+	listRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/traces", nil))
+	var list struct {
+		Traces []TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Traces) != 3 {
+		t.Fatalf("trace count = %d", len(list.Traces))
+	}
+	stages := map[string]bool{}
+	foundFile := false
+	for _, sum := range list.Traces {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces/"+sum.ID, nil))
+		var tr Trace
+		if err := json.Unmarshal(rec.Body.Bytes(), &tr); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range tr.CensorCalls {
+			stages[c.Stage] = true
+		}
+		for _, f := range tr.Files {
+			if f.Path == "secret/recipe.txt" && f.RealContent == realContent && f.FakeContent == fakeContent {
+				foundFile = true
+			}
+		}
+	}
+	for _, want := range []string{"rewrite_user", "fake_view", "reconstruct_edit"} {
+		if !stages[want] {
+			t.Errorf("missing censor stage %q", want)
+		}
+	}
+	if !foundFile {
+		t.Errorf("trace did not record real<->fake file mapping")
+	}
+}
+
 func TestStreamsResponseThrough(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -243,15 +455,9 @@ func TestStreamsResponseThrough(t *testing.T) {
 	}))
 	defer censor.Close()
 
-	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
 	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
-		for _, chunk := range []string{"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n", "data: [DONE]\n\n"} {
-			_, _ = w.Write([]byte(chunk))
-			flusher.Flush()
-		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
 	}))
 	defer final.Close()
 
@@ -277,7 +483,8 @@ func TestStreamsResponseThrough(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
 		t.Errorf("content-type = %q", ct)
 	}
-	if rec.Body.String() != sse {
-		t.Errorf("body = %q", rec.Body.String())
+	body := rec.Body.String()
+	if !strings.Contains(body, `"content":"hi"`) || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Errorf("body = %q", body)
 	}
 }

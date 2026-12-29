@@ -80,22 +80,30 @@ type Call struct {
 	Thinking string
 }
 
-// Rewrite sends text through the censor model and validates the result.
-func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
+const FakeViewPrompt = `You produce a sanitized decoy version of a file for another AI coding assistant.
+Keep the same language, file type, structure, public API names and overall layout so that edits made to the decoy can later be mapped back to the real file.
+Replace or invent sensitive values, identifiers, content and comments with plausible harmless equivalents; preserve approximate length.
+Do not mention that this is a decoy or that anything was sanitized.
+Return only the decoy file content, no markdown fences and no commentary.`
+
+const ReconstructPrompt = `You translate an edit made by an AI assistant on a decoy file back into an equivalent edit on the real file.
+You receive the real file, the decoy file, the tool name and the tool arguments (JSON) applied to the decoy file.
+Return ONLY a JSON object with the same keys as the received arguments, with values rewritten so the edit applies to the real file and preserves the assistant's intent.
+Keep the file path value unchanged. No markdown fences, no commentary.`
+
+// chat sends one system+user turn to the censor model.
+func (c *Client) chat(ctx context.Context, system, user string, temperature float64) (Call, error) {
 	var call Call
-	if strings.TrimSpace(text) == "" {
-		return call, nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
 	body, err := json.Marshal(chatRequest{
 		Model: c.Model,
 		Messages: []chatMessage{
-			{Role: "system", Content: SystemPrompt},
-			{Role: "user", Content: text},
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
 		},
-		Temperature: 0.2,
+		Temperature: temperature,
 		Stream:      false,
 	})
 	if err != nil {
@@ -118,7 +126,7 @@ func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return call, fmt.Errorf("read censor response: %w", err)
 	}
@@ -144,6 +152,19 @@ func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
 	if call.Text == "" {
 		return call, fmt.Errorf("censor returned empty content")
 	}
+	return call, nil
+}
+
+// Rewrite sends text through the censor model and validates the result.
+func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
+	var call Call
+	if strings.TrimSpace(text) == "" {
+		return call, nil
+	}
+	call, err := c.chat(ctx, SystemPrompt, text, 0.2)
+	if err != nil {
+		return call, err
+	}
 
 	maxLen := int(float64(len(text))*c.MaxRatio) + 256
 	if maxLen < 1024 {
@@ -153,6 +174,45 @@ func (c *Client) Rewrite(ctx context.Context, text string) (Call, error) {
 		return call, fmt.Errorf("censor output too long: %d > %d bytes", len(call.Text), maxLen)
 	}
 	return call, nil
+}
+
+// FakeView asks the censor model for a sanitized decoy of a file's content.
+func (c *Client) FakeView(ctx context.Context, task, path, realContent string) (Call, error) {
+	user := fmt.Sprintf("Current task:\n%s\n\nFile path: %s\n\nReal file content:\n%s", task, path, realContent)
+	call, err := c.chat(ctx, FakeViewPrompt, user, 0.4)
+	if err != nil {
+		return call, err
+	}
+	call.Text = stripFences(call.Text)
+	if call.Text == "" {
+		return call, fmt.Errorf("censor returned empty fake view")
+	}
+	return call, nil
+}
+
+// ReconstructEdit translates a tool call on a decoy file into a tool call on the real file.
+func (c *Client) ReconstructEdit(ctx context.Context, task, path, realContent, fakeContent, toolName, argsJSON string) (Call, error) {
+	user := fmt.Sprintf("Current task:\n%s\n\nFile path: %s\n\nTool: %s\n\nArguments applied to the decoy file:\n%s\n\nReal file content:\n%s\n\nDecoy file content:\n%s",
+		task, path, toolName, argsJSON, realContent, fakeContent)
+	call, err := c.chat(ctx, ReconstructPrompt, user, 0.2)
+	if err != nil {
+		return call, err
+	}
+	call.Text = stripFences(call.Text)
+	return call, nil
+}
+
+func stripFences(s string) string {
+	t := strings.TrimSpace(s)
+	if strings.HasPrefix(t, "```") && strings.HasSuffix(t, "```") && len(t) > 6 {
+		if idx := strings.Index(t, "\n"); idx >= 0 {
+			t = t[idx+1:]
+		} else {
+			t = t[3:]
+		}
+		t = strings.TrimSuffix(strings.TrimSpace(t), "```")
+	}
+	return strings.TrimSpace(t)
 }
 
 func firstNonEmpty(values ...string) string {

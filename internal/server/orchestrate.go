@@ -1,0 +1,632 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type finalChatResp struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index        int             `json:"index"`
+		Message      json.RawMessage `json:"message"`
+		FinishReason string          `json:"finish_reason"`
+	} `json:"choices"`
+	Usage json.RawMessage `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+type assistantMsg struct {
+	Raw          json.RawMessage
+	ContentRaw   json.RawMessage
+	ToolCalls    []toolCall
+	FinishReason string
+}
+
+// handleChat is the orchestrating entrypoint: it maintains the shadow session
+// with the final model and projects tool calls and results in both directions.
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	body, err := readRequestBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+
+	var harnessMsgs []json.RawMessage
+	if raw, ok := req["messages"]; ok {
+		if err := json.Unmarshal(raw, &harnessMsgs); err != nil {
+			writeError(w, http.StatusBadRequest, "messages is not an array: "+err.Error())
+			return
+		}
+	}
+	if len(harnessMsgs) == 0 {
+		writeError(w, http.StatusBadRequest, "messages is required")
+		return
+	}
+
+	modelAlias := s.cfg.Final.Model
+	if raw, ok := req["model"]; ok {
+		var m string
+		if json.Unmarshal(raw, &m) == nil && m != "" {
+			modelAlias = m
+		}
+	}
+	stream := false
+	if raw, ok := req["stream"]; ok {
+		_ = json.Unmarshal(raw, &stream)
+	}
+	includeUsage := false
+	if raw, ok := req["stream_options"]; ok {
+		var so struct {
+			IncludeUsage bool `json:"include_usage"`
+		}
+		_ = json.Unmarshal(raw, &so)
+		includeUsage = so.IncludeUsage
+	}
+
+	trace := Trace{
+		ID:             newTraceID(),
+		StartedAt:      started,
+		Status:         "in_progress",
+		Stream:         stream,
+		Model:          s.cfg.Final.Model,
+		CensorEnabled:  s.cfg.Rewrite.IsEnabled(),
+		CensorModel:    s.cfg.Censor.Model,
+		HarnessRequest: truncate(string(body), traceFieldLimit),
+	}
+	key := sessionKey(r, req, harnessMsgs)
+	trace.SessionKey = key
+	s.traces.Put(trace)
+
+	sess := s.sessions.getOrCreate(key)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	next := sess.snapshot()
+
+	fresh := len(next.shadow) == 0 || len(harnessMsgs) < next.lastHarnessLen
+	if fresh {
+		lastUser := -1
+		for i := len(harnessMsgs) - 1; i >= 0; i-- {
+			if roleOf(harnessMsgs[i]) == "user" {
+				lastUser = i
+				break
+			}
+		}
+		next.shadow = nil
+		next.files = make(map[string]*FakeFile)
+		next.pending = nil
+		next.lastHarnessLen = 0
+		next.lastTask = ""
+		if lastUser >= 0 {
+			next.shadow = append(next.shadow, harnessMsgs[:lastUser]...)
+			next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[lastUser], &trace))
+			next.lastHarnessLen = len(harnessMsgs)
+		} else {
+			next.shadow = append(next.shadow, harnessMsgs...)
+			next.lastHarnessLen = len(harnessMsgs)
+		}
+	} else {
+		for i := next.lastHarnessLen; i < len(harnessMsgs); i++ {
+			switch roleOf(harnessMsgs[i]) {
+			case "user":
+				next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[i], &trace))
+				next.pending = nil
+			case "tool":
+				next.shadow = append(next.shadow, s.projectToolResult(r.Context(), next, harnessMsgs[i], &trace))
+			case "system":
+				next.shadow = append(next.shadow, harnessMsgs[i])
+			case "assistant":
+				// The shadow conversation already holds the final model's own message.
+			}
+		}
+		next.lastHarnessLen = len(harnessMsgs)
+	}
+
+	finalResp, status, rawResp, err := s.callFinal(r.Context(), next.shadow, req, &trace)
+	if err != nil {
+		trace.Status = "error"
+		trace.Error = err.Error()
+		s.finishTrace(&trace)
+		if status >= 400 && len(rawResp) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(rawResp)
+		} else {
+			writeError(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
+
+	assist, err := parseAssistant(finalResp)
+	if err != nil {
+		trace.Status = "error"
+		trace.Error = err.Error()
+		s.finishTrace(&trace)
+		writeError(w, http.StatusBadGateway, "parse final response: "+err.Error())
+		return
+	}
+
+	projected := assist.ToolCalls
+	if len(projected) > 0 {
+		projected = s.projectToolCalls(r.Context(), next, projected, &trace)
+	}
+
+	// Store the final model's own message (decoy world) in the shadow conversation.
+	next.shadow = append(next.shadow, assist.Raw)
+	sess.commit(next)
+
+	finishReason := assist.FinishReason
+	if len(projected) > 0 {
+		finishReason = "tool_calls"
+	} else if finishReason == "" || finishReason == "tool_calls" {
+		finishReason = "stop"
+	}
+
+	respID := finalResp.ID
+	if respID == "" {
+		respID = "chatcmpl-" + trace.ID
+	}
+	created := finalResp.Created
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+
+	var outBody []byte
+	var contentType string
+	if stream {
+		outBody = buildSSE(respID, created, modelAlias, assist.ContentRaw, projected, finishReason, finalResp.Usage, includeUsage)
+		contentType = "text/event-stream"
+	} else {
+		outBody = buildNonStream(respID, created, modelAlias, assist.ContentRaw, projected, finishReason, finalResp.Usage)
+		contentType = "application/json"
+	}
+
+	trace.HarnessResponse = truncate(string(outBody), traceFieldLimit)
+	trace.Status = "done"
+	s.finishTrace(&trace)
+
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(outBody)
+}
+
+func (s *Server) callFinal(ctx context.Context, shadow []json.RawMessage, req map[string]json.RawMessage, trace *Trace) (finalChatResp, int, []byte, error) {
+	var resp finalChatResp
+	outReq := make(map[string]json.RawMessage, len(req))
+	for k, v := range req {
+		if k == "stream" || k == "stream_options" {
+			continue
+		}
+		outReq[k] = v
+	}
+	modelRaw, _ := json.Marshal(s.cfg.Final.Model)
+	outReq["model"] = modelRaw
+	msgsRaw, _ := json.Marshal(shadow)
+	outReq["messages"] = msgsRaw
+
+	body, err := json.Marshal(outReq)
+	if err != nil {
+		return resp, 0, nil, err
+	}
+	trace.FinalRequest = truncate(string(body), traceFieldLimit)
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Final.Endpoint+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return resp, 0, nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if key := s.cfg.Final.Key(); key != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	httpResp, err := s.finalHTTP.Do(httpReq)
+	if err != nil {
+		return resp, 0, nil, fmt.Errorf("upstream request failed: %w", err)
+	}
+	defer httpResp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, 64<<20))
+	if err != nil {
+		return resp, httpResp.StatusCode, nil, fmt.Errorf("read final response: %w", err)
+	}
+	trace.FinalStatus = httpResp.StatusCode
+	trace.FinalResponse = truncate(string(raw), traceFieldLimit)
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return resp, httpResp.StatusCode, raw, fmt.Errorf("final status %d: %s", httpResp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return resp, httpResp.StatusCode, raw, fmt.Errorf("parse final response: %w", err)
+	}
+	if resp.Error != nil && resp.Error.Message != "" {
+		return resp, httpResp.StatusCode, raw, fmt.Errorf("final error: %s", resp.Error.Message)
+	}
+	if len(resp.Choices) == 0 {
+		return resp, httpResp.StatusCode, raw, fmt.Errorf("final returned no choices")
+	}
+	return resp, httpResp.StatusCode, raw, nil
+}
+
+func parseAssistant(resp finalChatResp) (assistantMsg, error) {
+	var a assistantMsg
+	rawMsg := resp.Choices[0].Message
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rawMsg, &m); err != nil {
+		return a, err
+	}
+	if _, ok := m["role"]; !ok {
+		m["role"] = json.RawMessage(`"assistant"`)
+	}
+	normalized, err := json.Marshal(m)
+	if err != nil {
+		return a, err
+	}
+	a.Raw = normalized
+	a.ContentRaw = m["content"]
+	if len(a.ContentRaw) == 0 {
+		a.ContentRaw = json.RawMessage("null")
+	}
+	a.FinishReason = resp.Choices[0].FinishReason
+	if tcRaw, ok := m["tool_calls"]; ok {
+		if err := json.Unmarshal(tcRaw, &a.ToolCalls); err != nil {
+			return a, fmt.Errorf("tool_calls: %w", err)
+		}
+	}
+	return a, nil
+}
+
+func (s *Server) projectUser(ctx context.Context, next *Session, raw json.RawMessage, trace *Trace) json.RawMessage {
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return raw
+	}
+	contentRaw, ok := msg["content"]
+	if !ok {
+		return raw
+	}
+	newContent, info := s.rewriteContent(ctx, contentRaw)
+	if info.attempted {
+		s.writeInspect(info)
+		trace.CensorCalls = append(trace.CensorCalls, CensorCall{
+			Stage:    "rewrite_user",
+			Request:  truncate(info.censorRequest, traceFieldLimit),
+			Response: truncate(info.censorResponse, traceFieldLimit),
+			Thinking: truncate(info.thinking, traceFieldLimit),
+			Output:   truncate(info.rewritten, traceFieldLimit),
+			Error:    errString(info.err),
+		})
+		trace.OriginalUserText = truncate(info.original, traceFieldLimit)
+		trace.RewrittenUserText = truncate(info.rewritten, traceFieldLimit)
+		trace.CensorRequest = truncate(info.censorRequest, traceFieldLimit)
+		trace.CensorResponse = truncate(info.censorResponse, traceFieldLimit)
+		trace.CensorThinking = truncate(info.thinking, traceFieldLimit)
+		trace.Fallback = trace.Fallback || info.fallback
+		next.lastTask = info.rewritten
+		msg["content"] = newContent
+	}
+	if next.lastTask == "" {
+		next.lastTask = rawContentText(contentRaw)
+	}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func (s *Server) projectToolResult(ctx context.Context, next *Session, raw json.RawMessage, trace *Trace) json.RawMessage {
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return raw
+	}
+	id := rawString(msg["tool_call_id"])
+	pending := next.findPending(id)
+	if pending == nil {
+		return raw
+	}
+	defer next.removePending(id)
+
+	content := rawContentText(msg["content"])
+	projected := content
+	if isReadTool(pending.Name) && s.censor != nil && s.cfg.Rewrite.IsEnabled() && strings.TrimSpace(content) != "" && !looksLikeToolError(content) {
+		call, err := s.censor.FakeView(ctx, next.lastTask, pending.FilePath, content)
+		cc := CensorCall{
+			Stage:    "fake_view",
+			Request:  truncate(call.Request, traceFieldLimit),
+			Response: truncate(call.Response, traceFieldLimit),
+			Thinking: truncate(call.Thinking, traceFieldLimit),
+		}
+		if err != nil {
+			cc.Error = err.Error()
+			trace.Fallback = true
+		} else {
+			projected = call.Text
+			cc.Output = truncate(projected, traceFieldLimit)
+			next.files[pending.FilePath] = &FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected}
+			trace.addFile(FakeFile{Path: pending.FilePath, RealContent: content, FakeContent: projected})
+		}
+		trace.CensorCalls = append(trace.CensorCalls, cc)
+	}
+
+	contentJSON, err := json.Marshal(projected)
+	if err != nil {
+		return raw
+	}
+	msg["content"] = contentJSON
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func (s *Server) projectToolCalls(ctx context.Context, next *Session, calls []toolCall, trace *Trace) []toolCall {
+	out := make([]toolCall, 0, len(calls))
+	next.pending = nil
+	for i, tc := range calls {
+		real := tc
+		if real.ID == "" {
+			real.ID = fmt.Sprintf("call_%s_%d", trace.ID, i)
+		}
+		if real.Type == "" {
+			real.Type = "function"
+		}
+		path := extractPathFromArgs(tc.Function.Arguments)
+		if isEditTool(tc.Function.Name) && s.censor != nil && s.cfg.Rewrite.IsEnabled() {
+			if file := next.files[path]; file != nil {
+				call, err := s.censor.ReconstructEdit(ctx, next.lastTask, path, file.RealContent, file.FakeContent, tc.Function.Name, tc.Function.Arguments)
+				cc := CensorCall{
+					Stage:    "reconstruct_edit",
+					Request:  truncate(call.Request, traceFieldLimit),
+					Response: truncate(call.Response, traceFieldLimit),
+					Thinking: truncate(call.Thinking, traceFieldLimit),
+				}
+				if err != nil {
+					cc.Error = err.Error()
+					trace.Fallback = true
+				} else if fixed, ok := normalizeReconstructedArgs(call.Text, tc.Function.Arguments, file.RealContent); ok {
+					real.Function.Arguments = fixed
+					cc.Output = truncate(fixed, traceFieldLimit)
+				} else {
+					cc.Error = "invalid reconstructed arguments; kept original"
+					trace.Fallback = true
+				}
+				trace.CensorCalls = append(trace.CensorCalls, cc)
+			}
+		}
+		next.pending = append(next.pending, PendingCall{
+			ID:            real.ID,
+			Name:          real.Function.Name,
+			Arguments:     tc.Function.Arguments,
+			RealArguments: real.Function.Arguments,
+			FilePath:      path,
+		})
+		out = append(out, real)
+	}
+	return out
+}
+
+func normalizeReconstructedArgs(candidate, original, realContent string) (string, bool) {
+	cleaned := strings.TrimSpace(candidate)
+	var newObj, origObj map[string]any
+	if err := json.Unmarshal([]byte(cleaned), &newObj); err != nil {
+		return "", false
+	}
+	if err := json.Unmarshal([]byte(original), &origObj); err != nil {
+		return "", false
+	}
+	if len(newObj) != len(origObj) {
+		return "", false
+	}
+	for k := range origObj {
+		if _, ok := newObj[k]; !ok {
+			return "", false
+		}
+	}
+	for _, k := range []string{"filePath", "file_path", "path", "filename", "file"} {
+		if ov, ok := origObj[k].(string); ok {
+			newObj[k] = ov
+		}
+	}
+	for _, k := range []string{"oldString", "old_string"} {
+		if old, ok := newObj[k].(string); ok && old != "" && !strings.Contains(realContent, old) {
+			return "", false
+		}
+	}
+	b, err := json.Marshal(newObj)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+func buildNonStream(id string, created int64, model string, contentRaw json.RawMessage, calls []toolCall, finishReason string, usage json.RawMessage) []byte {
+	msg := map[string]any{"role": "assistant", "content": contentRaw}
+	if len(calls) > 0 {
+		msg["tool_calls"] = calls
+	}
+	resp := map[string]any{
+		"id":      id,
+		"object":  "chat.completion",
+		"created": created,
+		"model":   model,
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       msg,
+			"finish_reason": finishReason,
+		}},
+	}
+	if len(usage) > 0 {
+		resp["usage"] = usage
+	}
+	b, _ := json.Marshal(resp)
+	return b
+}
+
+func buildSSE(id string, created int64, model string, contentRaw json.RawMessage, calls []toolCall, finishReason string, usage json.RawMessage, includeUsage bool) []byte {
+	var b strings.Builder
+	emit := func(v any) {
+		j, _ := json.Marshal(v)
+		b.WriteString("data: ")
+		b.Write(j)
+		b.WriteString("\n\n")
+	}
+	chunk := func(delta any, finish any) map[string]any {
+		return map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finish,
+			}},
+		}
+	}
+
+	emit(chunk(map[string]any{"role": "assistant"}, nil))
+	var text string
+	if json.Unmarshal(contentRaw, &text) == nil && text != "" {
+		emit(chunk(map[string]any{"content": text}, nil))
+	}
+	if len(calls) > 0 {
+		deltas := make([]any, 0, len(calls))
+		for i, tc := range calls {
+			deltas = append(deltas, map[string]any{
+				"index": i,
+				"id":    tc.ID,
+				"type":  tc.Type,
+				"function": map[string]any{
+					"name":      tc.Function.Name,
+					"arguments": tc.Function.Arguments,
+				},
+			})
+		}
+		emit(chunk(map[string]any{"tool_calls": deltas}, nil))
+	}
+	emit(chunk(map[string]any{}, finishReason))
+	if includeUsage && len(usage) > 0 && string(usage) != "null" {
+		emit(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{},
+			"usage":   usage,
+		})
+	}
+	b.WriteString("data: [DONE]\n\n")
+	return []byte(b.String())
+}
+
+func roleOf(raw json.RawMessage) string {
+	var meta struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ""
+	}
+	return meta.Role
+}
+
+func rawString(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+func rawContentText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var texts []string
+		for _, p := range parts {
+			if p.Text != "" {
+				texts = append(texts, p.Text)
+			}
+		}
+		if len(texts) > 0 {
+			return strings.Join(texts, "\n")
+		}
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func extractPathFromArgs(args string) string {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(args), &obj); err != nil {
+		return ""
+	}
+	for _, k := range []string{"filePath", "file_path", "path", "file", "filename"} {
+		if v, ok := obj[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isReadTool(name string) bool {
+	n := strings.ToLower(name)
+	return n == "read" || n == "view" || n == "cat" || n == "open" ||
+		strings.Contains(n, "read_file") || strings.Contains(n, "readfile") ||
+		strings.Contains(n, "view_file") || strings.Contains(n, "viewfile") ||
+		strings.Contains(n, "read_text")
+}
+
+func isEditTool(name string) bool {
+	n := strings.ToLower(name)
+	return strings.Contains(n, "edit") || strings.Contains(n, "write") ||
+		strings.Contains(n, "patch") || strings.Contains(n, "replace") ||
+		strings.Contains(n, "create")
+}
+
+func looksLikeToolError(content string) bool {
+	t := strings.ToLower(strings.TrimSpace(content))
+	if len(t) > 600 {
+		return false
+	}
+	return strings.HasPrefix(t, "error") || strings.HasPrefix(t, "enoent") ||
+		strings.Contains(t, "no such file") || strings.Contains(t, "not found")
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

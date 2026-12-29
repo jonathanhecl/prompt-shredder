@@ -7,6 +7,16 @@ import (
 	"time"
 )
 
+// CensorCall is one exchange with the intermediate (censor) model.
+type CensorCall struct {
+	Stage    string `json:"stage"`
+	Request  string `json:"request,omitempty"`
+	Response string `json:"response,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
+	Output   string `json:"output,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // Trace is one full request round trip, exposed to the debug web UI.
 type Trace struct {
 	ID         string    `json:"id"`
@@ -16,21 +26,40 @@ type Trace struct {
 	Error      string    `json:"error,omitempty"`
 	Stream     bool      `json:"stream"`
 	Fallback   bool      `json:"fallback,omitempty"`
+	SessionKey string    `json:"session_key,omitempty"`
 
 	Model         string `json:"model"`
 	FinalStatus   int    `json:"final_status,omitempty"`
 	CensorEnabled bool   `json:"censor_enabled"`
 	CensorModel   string `json:"censor_model,omitempty"`
 
-	HarnessRequest    string `json:"harness_request"`
-	OriginalUserText  string `json:"original_user_text"`
-	CensorRequest     string `json:"censor_request,omitempty"`
-	CensorResponse    string `json:"censor_response,omitempty"`
-	CensorThinking    string `json:"censor_thinking,omitempty"`
-	RewrittenUserText string `json:"rewritten_user_text,omitempty"`
-	FinalRequest      string `json:"final_request,omitempty"`
-	FinalResponse     string `json:"final_response,omitempty"`
-	HarnessResponse   string `json:"harness_response,omitempty"`
+	HarnessRequest    string       `json:"harness_request"`
+	OriginalUserText  string       `json:"original_user_text"`
+	CensorRequest     string       `json:"censor_request,omitempty"`
+	CensorResponse    string       `json:"censor_response,omitempty"`
+	CensorThinking    string       `json:"censor_thinking,omitempty"`
+	CensorCalls       []CensorCall `json:"censor_calls,omitempty"`
+	RewrittenUserText string       `json:"rewritten_user_text,omitempty"`
+	Files             []FakeFile   `json:"files,omitempty"`
+	FinalRequest      string       `json:"final_request,omitempty"`
+	FinalResponse     string       `json:"final_response,omitempty"`
+	HarnessResponse   string       `json:"harness_response,omitempty"`
+}
+
+func (t *Trace) addFile(f FakeFile) {
+	for i := range t.Files {
+		if t.Files[i].Path == f.Path {
+			t.Files[i] = f
+			return
+		}
+	}
+	t.Files = append(t.Files, f)
+}
+
+func (t Trace) clone() Trace {
+	t.CensorCalls = append([]CensorCall(nil), t.CensorCalls...)
+	t.Files = append([]FakeFile(nil), t.Files...)
+	return t
 }
 
 // TraceSummary is the light list entry for the UI.
@@ -68,7 +97,7 @@ func (s *TraceStore) Put(t Trace) {
 	if _, exists := s.byID[t.ID]; !exists {
 		s.order = append(s.order, t.ID)
 	}
-	s.byID[t.ID] = t
+	s.byID[t.ID] = t.clone()
 	for len(s.order) > s.max {
 		oldest := s.order[0]
 		s.order = s.order[1:]
@@ -81,6 +110,9 @@ func (s *TraceStore) Get(id string) (Trace, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.byID[id]
+	if ok {
+		t = t.clone()
+	}
 	return t, ok
 }
 
@@ -91,6 +123,10 @@ func (s *TraceStore) List() []TraceSummary {
 	out := make([]TraceSummary, 0, len(s.order))
 	for i := len(s.order) - 1; i >= 0; i-- {
 		t := s.byID[s.order[i]]
+		preview := t.OriginalUserText
+		if preview == "" {
+			preview = t.HarnessRequest
+		}
 		out = append(out, TraceSummary{
 			ID:         t.ID,
 			StartedAt:  t.StartedAt,
@@ -99,7 +135,7 @@ func (s *TraceStore) List() []TraceSummary {
 			Stream:     t.Stream,
 			Fallback:   t.Fallback,
 			Model:      t.Model,
-			Preview:    truncate(t.OriginalUserText, 120),
+			Preview:    truncate(preview, 120),
 		})
 	}
 	return out

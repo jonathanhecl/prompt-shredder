@@ -1,11 +1,13 @@
 # prompt-shredder
 
 A local, model-agnostic tunnel that sits between an agent harness (OpenCode
-first) and the final LLM provider. An intermediate local model rewrites the
-last user message before it reaches the provider; structured fields (tools,
-tool calls, streaming) pass through untouched.
+first) and the final LLM provider. An intermediate local model (the censor)
+rewrites prompts, generates decoy views of tool results, and reconstructs real
+tool calls before they reach the harness. The tunnel keeps a shadow session
+with the final model so it never sees the real prompt or real files.
 
-Status: MVP scaffold working against OpenAI-compatible chat completions.
+Status: stateful OpenAI-compatible MVP with read/edit tool projection, shadow
+sessions and debug web panel.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 

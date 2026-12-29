@@ -36,6 +36,7 @@ type Server struct {
 	finalHTTP *http.Client
 	log       *slog.Logger
 	traces    *TraceStore
+	sessions  *SessionStore
 
 	inspectMu   sync.Mutex
 	inspectFile *os.File
@@ -51,6 +52,7 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 		log:       logger,
 		finalHTTP: &http.Client{},
 		traces:    NewTraceStore(200),
+		sessions:  newSessionStore(100),
 	}
 	if cfg.Rewrite.IsEnabled() {
 		s.censor = rewrite.New(cfg.Censor.Endpoint, cfg.Censor.Model, cfg.Censor.Key(), cfg.Rewrite.Timeout(), cfg.Rewrite.MaxRatio())
@@ -112,73 +114,6 @@ func (s *Server) handleTraceGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTraceClear(w http.ResponseWriter, r *http.Request) {
 	s.traces.Clear()
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	started := time.Now()
-	body, err := readRequestBody(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	var req map[string]json.RawMessage
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-		return
-	}
-
-	trace := Trace{
-		ID:             newTraceID(),
-		StartedAt:      started,
-		Status:         "in_progress",
-		Model:          s.cfg.Final.Model,
-		CensorEnabled:  s.cfg.Rewrite.IsEnabled(),
-		CensorModel:    s.cfg.Censor.Model,
-		HarnessRequest: truncate(string(body), traceFieldLimit),
-	}
-	if raw, ok := req["stream"]; ok {
-		_ = json.Unmarshal(raw, &trace.Stream)
-	}
-	s.traces.Put(trace)
-
-	if msgsRaw, ok := req["messages"]; ok {
-		newMsgs, info, err := s.rewriteMessages(r.Context(), msgsRaw)
-		if err != nil {
-			s.log.Warn("rewrite failed, forwarding original", "error", err)
-		} else {
-			req["messages"] = newMsgs
-		}
-		trace.OriginalUserText = info.original
-		trace.RewrittenUserText = info.rewritten
-		trace.CensorRequest = truncate(info.censorRequest, traceFieldLimit)
-		trace.CensorResponse = truncate(info.censorResponse, traceFieldLimit)
-		trace.CensorThinking = truncate(info.thinking, traceFieldLimit)
-		trace.Fallback = info.fallback
-	}
-
-	modelRaw, err := json.Marshal(s.cfg.Final.Model)
-	if err != nil {
-		trace.Status = "error"
-		trace.Error = err.Error()
-		s.finishTrace(&trace)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req["model"] = modelRaw
-
-	out, err := json.Marshal(req)
-	if err != nil {
-		trace.Status = "error"
-		trace.Error = err.Error()
-		s.finishTrace(&trace)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	trace.FinalRequest = truncate(string(out), traceFieldLimit)
-	s.traces.Put(trace)
-
-	s.forward(w, r, http.MethodPost, "/chat/completions", out, &trace)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {

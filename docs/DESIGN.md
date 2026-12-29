@@ -177,28 +177,116 @@ to the censor and final endpoints itself.
 
 ## Request lifecycle and debug panel
 
-Current MVP flow per harness request:
+Flow per harness request:
 
 1. Harness sends the request to the tunnel (it only ever talks to the tunnel).
-2. Tunnel calls the censor (intermediate) model with the last user message and
-   gets back a rewritten version. The censor's `reasoning_content` /
-   `reasoning` / `reasoning_text` (if any) is captured for debugging and never
-   forwarded to the harness.
-3. Tunnel sends the rebuilt request (rewritten user text, original tools,
-   final.model) to the final model and streams its response back to the
-   harness.
-4. The whole exchange is recorded in memory (last 200 requests) and exposed on
-   the tunnel's own web panel: `http://<listen>/`.
+2. Tunnel correlates the request with a shadow session, projects the new user
+   message through the censor model, and forwards the decoy conversation to
+   the final model (buffered, non-streaming on the upstream side).
+3. If the final model returns tool calls, the tunnel projects them (decoy file
+   edit -> reconstructed real edit) and returns them to the harness, buffering
+   the pending calls until the harness sends their tool results.
+4. When the harness sends tool results, the tunnel projects them (real read
+   content -> censor-generated decoy view) into the shadow conversation and
+   calls the final model again.
+5. The harness-facing answer is synthesized as JSON or SSE from the final
+   model's response.
+6. Each request is recorded in memory (last 200 requests) and exposed on the
+   tunnel's own web panel: `http://<listen>/`.
 
 The panel shows, per request: the raw harness request, the original vs
-rewritten user text, the censor request/response and hidden thinking, the
-final request/response, and the response delivered to the harness. API:
-`GET /api/traces`, `GET /api/traces/{id}`, `DELETE /api/traces`.
+rewritten user text, every censor call (rewrite_user, fake_view,
+reconstruct_edit) with stage, hidden thinking, request/response and output,
+real<->decoy file mappings, the final request/response, and the response
+delivered to the harness. API: `GET /api/traces`, `GET /api/traces/{id}`,
+`DELETE /api/traces`.
 
-Next iteration (hidden censor orchestration): let the censor model also
-post-process or validate the final response, or run an internal multi-step
-loop with the final model, before returning a single harness-shaped response
-(content or tool_calls). Streaming and tool deltas must stay intact.
+## Orchestrated shadow session
+
+Decision: the censor model generates a **free-form decoy file view** (no
+deterministic placeholder scheme). The tunnel keeps the real and decoy
+contents and asks the censor model to translate each edit on the decoy back
+onto the real file.
+
+The tunnel is an active orchestrator that hides the real world from the final
+model and hides the final model from the harness.
+
+Two worlds:
+
+- **Real world**: harness conversation, real files, real tool results, user's
+  raw prompt.
+- **Sanitized world**: what the final ("censored") model sees: innocuous task
+  descriptions, fake/redacted files, placeholder values, neutral wording. The
+  final model never knows it is working on a projection.
+
+The tunnel owns the mapping between both worlds and a shadow conversation with
+the final model. It is a stateful translator for both directions:
+
+- **Harness -> final**: mask user prompt, split into innocuous tasks/plan,
+  rewrite tool results (file contents, command output) into a sanitized view
+  consistent with earlier masking.
+- **Final -> harness**: convert final's tool calls into real tool calls the
+  harness can execute, and reconstruct edits/results using the inverse mapping
+  before sending them to the harness.
+
+Example trace (user asks for something "dangerous" involving a real file):
+
+1. Harness sends user prompt to tunnel.
+2. Tunnel sends it to the censor model: it plans, splits into innocuous tasks
+   and masks sensitive terms.
+3. Tunnel sends an innocuous task to the final model.
+4. Final model asks to read a file (tool call, sanitized filename).
+5. Tunnel maps the read to the real path and returns that tool call to the
+   harness (the harness thinks the model asked for it).
+6. Harness executes the read and sends the real file content back to tunnel.
+7. Tunnel records the masking mapping, produces a censored/fake version of the
+   file (and a neutral task description) and sends it to the final model.
+8. Final model works on the fake view, edits it, and responds with tool calls
+   / text to the censor/tunnel.
+9. Tunnel applies the inverse mapping to reconstruct the edit against the real
+   file and returns the reconstructed tool calls to the harness.
+10. Harness executes the edit. The real conversation proceeds; the final
+    model never saw the sensitive data or the real prompt.
+
+Implemented (first stateful slice):
+
+- **State**: in-memory `Session` per conversation (max 100), keyed by a
+  fingerprint of the stable message prefix up to the first user message plus
+  optional `prompt_cache_key`/`user`, or header `X-Shredder-Session`. Holds
+  the shadow message list, `fake files` map (real path -> real+decoy content),
+  pending tool calls, last projected task, and last harness message count.
+- **Projection**:
+  - user text -> `rewrite_user` (censor rewrite, kept in `lastTask`).
+  - read tool result -> `fake_view` (censor generates decoy, stored in map).
+  - edit/write tool call -> `reconstruct_edit` (censor returns JSON args for the
+    real file; tunnel validates same keys, forces path unchanged, and requires
+    `oldString` to exist in the real file; otherwise falls back to original
+    args and marks the trace).
+- **Tool calls** keep the final model's IDs and names; the harness receives
+  reconstructed arguments. Pending calls are tracked by ID until the harness
+  returns their tool result.
+- **Fake view edits**: because the view is free-form, reconstruction is an LLM
+  call over (task, tool, args, real content, decoy content), not a mechanical
+  inverse substitution. Validation limits corruption.
+- **Streaming**: upstream is buffered; the harness receives synthesized SSE
+  chunks (role, content, tool_calls, finish, optional usage, `[DONE]`).
+- **Debug panel**: both worlds, every censor stage, hidden reasoning, and the
+  real<->decoy file mapping are exposed.
+
+Known gaps / next iterations:
+
+- Paths are currently identical in both worlds (only content is decoyed); fake
+  filenames would need a path mapping in both directions.
+- Only read/edit/write-style tools are projected. `bash`, `glob`, `grep`, web
+  tools and others pass through unmasked; their outputs are not decoyed.
+- User prompt splitting into multiple innocuous tasks/plan is still a single
+  rewrite, not a plan executor.
+- If a session's harness history shrinks, the shadow session resets (old fake
+  files and pending calls are dropped).
+- Free-form reconstruction can fail validation; currently falls back to the
+  original decoy args instead of retrying the censor model.
+- Streaming is synthesized after the final response completes (no incremental
+  relay).
 
 ## MVP scope (suggested)
 
