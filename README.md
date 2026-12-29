@@ -12,6 +12,11 @@ visibility filtering, shadow sessions and debug web panel.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 
+## Disclaimer
+
+This is a proof of concept created for educational purposes. The author is not
+responsible for any misuse of this tool.
+
 ## Quick start
 
 ```bash
