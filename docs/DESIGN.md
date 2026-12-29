@@ -1,0 +1,159 @@
+# prompt-shredder — design notes
+
+## Problem
+
+Agent harnesses send raw user prompts, provider system prompts and large tool
+outputs straight to the upstream model. Some prompts (security research,
+malware analysis, adult or sensitive topics, unusual formatting) trigger
+provider-side safety filters: refusals, degraded answers, or account flags for
+"suspicious activity".
+
+## Idea
+
+Insert a transparent HTTP tunnel between the harness and the provider. The
+harness points its base URL at the tunnel; the tunnel holds the real upstream
+credentials. For each request it runs a local intermediate model that:
+
+1. Rewrites the prompt to be explicit, well-justified and "safe" to read
+   (adds framing/context, removes trigger words, keeps intent).
+2. Sanitizes the payload: strips harness fingerprints, trims/summarizes context,
+   filters what the final model is allowed to see.
+3. Forwards a clean, provider-compatible request.
+
+The final model never knows the tunnel exists. The tunnel owns the context.
+
+## Feasibility
+
+Yes. Go is a good fit: `net/http` reverse proxy, SSE streaming, low overhead,
+single binary. The hard parts are not the proxy; they are:
+
+- **Protocol fidelity**: modern harnesses rely on streaming, tool calls,
+  thinking blocks, prompt caching and token accounting. Rewriting the payload
+  without breaking structured fields is the main engineering risk.
+- **Intent preservation**: a local model can distort constraints, drop
+  requirements or hallucinate justification. Code blocks, identifiers, paths
+  and exact strings should pass through untouched or be validated.
+- **Provider heuristics**: rewriting reduces false positives, it does not
+  guarantee anything against classifiers or account-level bans. Treat it as
+  probabilistic.
+- **Prompt caching**: rewriting the stable prefix on every turn invalidates
+  provider cache. Rewrites should be deterministic and cached themselves.
+- **Prompt injection**: the intermediate model now parses untrusted input and
+  produces trusted output. It must not be able to smuggle instructions
+  through unvalidated.
+- **Streaming latency**: adding a local model round-trip per request adds
+  latency; only rewritten stages should block, responses should stream as-is.
+
+## Sketched architecture
+
+```
+harness -> HTTP :PORT (Anthropic /v1/messages, OpenAI /v1/chat/completions)
+            |
+            v
+       tunnel core
+            |  parse request, detect protocol
+            |  extract rewrite-target segments (user text / tool results)
+            |  context policy: include, trim, summarize, drop
+            |  local rewriter (Ollama / llama.cpp / OpenAI-compatible)
+            |  validate rewrite (intent diff, preserve code, size limits)
+            |  rebuild request, cache rewritten prefix
+            v
+        upstream provider (API key lives here)
+            |
+            v  stream response back untouched
+```
+
+## Components
+
+- `cmd/prompt-shredder` — entrypoint, config loading, graceful shutdown.
+- `internal/server` — protocol listeners, auth handling, streaming proxy.
+- `internal/protocol` — Anthropic Messages and OpenAI Chat Completions
+  request/response types, extraction and rebuild.
+- `internal/pipeline` — ordered rewrite stages and policies.
+- `internal/rewriter` — local model client, rewrite prompts, output validation.
+- `internal/context` — token budget, selection, summarization, allowlists.
+- `internal/config` — YAML config: providers, routes, rewrite policy, limits.
+
+## First protocol: OpenAI Chat Completions (OpenCode)
+
+Decision: OpenCode is the first harness. Its V2 config uses the `providers`
+object with `package: "@opencode/ai/providers/openai-compatible"` and
+`settings.baseURL`. Chat goes to `<baseURL>/chat/completions`; model discovery
+(optional) reads `<baseURL>/models`. The tunnel therefore serves
+`/v1/chat/completions` (the base URL includes `/v1`).
+
+OpenCode wiring (consumer side):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "shredder": {
+      "name": "prompt-shredder",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "{env:SHREDDER_API_KEY}"
+      },
+      "models": {
+        "coder": {
+          "modelID": "upstream-model-id",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 200000, "output": 32000 }
+        }
+      }
+    }
+  }
+}
+```
+
+If the tunnel implements `GET /v1/models`, `discovery: { "format": "openai" }`
+can replace the explicit `models` map.
+
+Request fields the tunnel must preserve or handle correctly:
+
+- `model`: mapped from the OpenCode-facing alias to the upstream model.
+- `messages[]`: `system`, `user`, `assistant`, `tool`; content may be a string
+  or an array of parts. `tool_calls` on assistant messages and `tool_call_id`
+  on tool messages must survive untouched.
+- `tools[]` / `tool_choice`: forwarded as-is; do not let the rewriter alter
+  them.
+- `stream: true` with SSE (`data: {...}`, `data: [DONE]`) and tool-call deltas;
+  proxy incrementally, do not buffer the whole response.
+- `stream_options.include_usage`, `reasoning*`, `max_completion_tokens` vs
+  `max_tokens`, `prompt_cache_key`: opaque pass-through unless explicitly
+  configured.
+- Request compression (`zstd`/`gzip`): OpenCode may send compressed bodies if
+  configured; simplest is to keep `encoding: "none"` on the tunnel provider
+  and still decode gzip/zstd defensively.
+
+Rewrite target for the MVP: only the last `user` message's text content (string
+or text parts). Everything else is forwarded byte-for-byte after JSON
+round-tripping. Tool result messages are left alone in the MVP; they are the
+next context-control target.
+
+## MVP scope (suggested)
+
+1. OpenAI Chat Completions only: `POST /v1/chat/completions` and optionally
+   `GET /v1/models`.
+2. Streaming and non-streaming pass-through with tool calls intact.
+3. Rewrite only the last user message (no context governance yet).
+4. Local rewriter via Ollama's OpenAI-compatible endpoint, deterministic
+   prompt, strict validation with fallback to the original text on failure.
+5. Config: listen address, upstream URL/key, local model endpoint/model,
+   enable/disable, max rewrite size, model alias mapping.
+6. Request inspector log (redacted) for debugging what was sent upstream.
+
+Later: context trimming/summarization of tool results, multiple policy
+profiles, caching rewritten prefixes, response-side normalization, metrics,
+request dry-run, Anthropic Messages protocol.
+
+## Open questions
+
+- Is the goal mainly avoiding false-positive refusals, or also hiding content
+  from provider inspection (stronger rewriting/obfuscation)?
+- Which local rewriter model is the default (backend default is Ollama)?
+- Should the tunnel preserve provider prompt caching at the cost of less
+  aggressive rewriting?
+- Where do provider credentials live: tunnel config only, or can the harness
+  still send its own?
