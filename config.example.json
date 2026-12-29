@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:8787",
+  "censor": {
+    "endpoint": "http://127.0.0.1:11434/v1",
+    "model": "qwen3:8b",
+    "api_key_env": "CENSOR_API_KEY"
+  },
+  "final": {
+    "endpoint": "https://api.example.com/v1",
+    "model": "provider/model-id",
+    "api_key_env": "FINAL_API_KEY"
+  },
+  "rewrite": {
+    "enabled": true,
+    "timeout_seconds": 60,
+    "max_output_ratio": 3
+  },
+  "inspect_file": ""
+}
