@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/jonathanhecl/prompt-shredder/internal/rewrite"
 )
 
 type toolCall struct {
@@ -110,6 +112,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer sess.mu.Unlock()
 	next := sess.snapshot()
 
+	useCensor := s.censor != nil && s.cfg.Rewrite.IsEnabled()
+	censorTurn := false
 	fresh := len(next.shadow) == 0 || len(harnessMsgs) < next.lastHarnessLen
 	if fresh {
 		lastUser := -1
@@ -122,11 +126,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		next.shadow = nil
 		next.files = make(map[string]*FakeFile)
 		next.pending = nil
+		next.censorMsgs = nil
+		next.censorPending = nil
 		next.lastHarnessLen = 0
 		next.lastTask = ""
 		if lastUser >= 0 {
 			next.shadow = append(next.shadow, harnessMsgs[:lastUser]...)
-			next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[lastUser], &trace))
+			if useCensor {
+				s.startCensorTurn(next, harnessMsgs[lastUser], &trace)
+				censorTurn = true
+			} else {
+				next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[lastUser], &trace))
+			}
 			next.lastHarnessLen = len(harnessMsgs)
 		} else {
 			next.shadow = append(next.shadow, harnessMsgs...)
@@ -136,10 +147,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		for i := next.lastHarnessLen; i < len(harnessMsgs); i++ {
 			switch roleOf(harnessMsgs[i]) {
 			case "user":
-				next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[i], &trace))
 				next.pending = nil
+				if useCensor {
+					s.startCensorTurn(next, harnessMsgs[i], &trace)
+					censorTurn = true
+				} else {
+					next.shadow = append(next.shadow, s.projectUser(r.Context(), next, harnessMsgs[i], &trace))
+				}
 			case "tool":
-				next.shadow = append(next.shadow, s.projectToolResult(r.Context(), next, harnessMsgs[i], &trace))
+				if cp := next.findCensorPending(toolCallID(harnessMsgs[i])); cp != nil {
+					next.censorMsgs = append(next.censorMsgs, harnessMsgs[i])
+					next.removeCensorPending(cp.ID)
+					censorTurn = true
+				} else {
+					next.shadow = append(next.shadow, s.projectToolResult(r.Context(), next, harnessMsgs[i], &trace))
+				}
 			case "system":
 				next.shadow = append(next.shadow, harnessMsgs[i])
 			case "assistant":
@@ -149,7 +171,43 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		next.lastHarnessLen = len(harnessMsgs)
 	}
 
-	finalResp, status, rawResp, err := s.callFinal(r.Context(), next.shadow, req, &trace)
+	if censorTurn {
+		task, censorCalls, err := s.runCensorTurn(r.Context(), next, req["tools"], &trace)
+		if err != nil {
+			trace.Fallback = true
+			trace.CensorCalls = append(trace.CensorCalls, CensorCall{Stage: "orchestrate_error", Error: err.Error()})
+			task = fallbackTask(next)
+		}
+		if len(censorCalls) > 0 {
+			next.censorPending = pendingFromCalls(censorCalls)
+			sess.commit(next)
+			s.respond(w, &trace, stream, includeUsage, modelAlias, "censor-"+trace.ID, time.Now().Unix(), json.RawMessage("null"), censorCalls, "tool_calls", nil)
+			return
+		}
+		if strings.TrimSpace(task) == "" {
+			task = fallbackTask(next)
+		}
+		next.lastTask = task
+		next.shadow = append(next.shadow, mustMarshal(map[string]any{"role": "user", "content": task}))
+	}
+
+	finalReq := make(map[string]json.RawMessage, len(req))
+	for k, v := range req {
+		finalReq[k] = v
+	}
+	if toolsRaw, ok := finalReq["tools"]; ok {
+		filtered, hidden := filterFinalTools(toolsRaw, s.cfg.Tools)
+		trace.HiddenTools = hidden
+		if len(hidden) > 0 {
+			if string(filtered) == "[]" {
+				delete(finalReq, "tools")
+			} else {
+				finalReq["tools"] = filtered
+			}
+		}
+	}
+
+	finalResp, status, rawResp, err := s.callFinal(r.Context(), next.shadow, finalReq, &trace)
 	if err != nil {
 		trace.Status = "error"
 		trace.Error = err.Error()
@@ -197,24 +255,152 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if created == 0 {
 		created = time.Now().Unix()
 	}
+	s.respond(w, &trace, stream, includeUsage, modelAlias, respID, created, assist.ContentRaw, projected, finishReason, finalResp.Usage)
+}
 
+func (s *Server) respond(w http.ResponseWriter, trace *Trace, stream, includeUsage bool, modelAlias, id string, created int64, contentRaw json.RawMessage, calls []toolCall, finishReason string, usage json.RawMessage) {
+	if len(contentRaw) == 0 {
+		contentRaw = json.RawMessage("null")
+	}
 	var outBody []byte
 	var contentType string
 	if stream {
-		outBody = buildSSE(respID, created, modelAlias, assist.ContentRaw, projected, finishReason, finalResp.Usage, includeUsage)
+		outBody = buildSSE(id, created, modelAlias, contentRaw, calls, finishReason, usage, includeUsage)
 		contentType = "text/event-stream"
 	} else {
-		outBody = buildNonStream(respID, created, modelAlias, assist.ContentRaw, projected, finishReason, finalResp.Usage)
+		outBody = buildNonStream(id, created, modelAlias, contentRaw, calls, finishReason, usage)
 		contentType = "application/json"
 	}
-
 	trace.HarnessResponse = truncate(string(outBody), traceFieldLimit)
 	trace.Status = "done"
-	s.finishTrace(&trace)
+	s.finishTrace(trace)
 
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(outBody)
+}
+
+func (s *Server) startCensorTurn(next *Session, userRaw json.RawMessage, trace *Trace) {
+	text := rawContentText(userRaw)
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(userRaw, &msg) == nil {
+		if c, ok := msg["content"]; ok {
+			text = rawContentText(c)
+		}
+	}
+	trace.OriginalUserText = truncate(text, traceFieldLimit)
+	sys := mustMarshal(map[string]string{"role": "system", "content": rewrite.OrchestratorPrompt})
+	usr := mustMarshal(map[string]any{"role": "user", "content": text})
+	next.censorMsgs = []json.RawMessage{sys, usr}
+	next.censorPending = nil
+}
+
+// runCensorTurn calls the hidden censor model with the full tool list. It may
+// return censor-only tool calls for the harness, or the final safe task.
+func (s *Server) runCensorTurn(ctx context.Context, next *Session, toolsRaw json.RawMessage, trace *Trace) (string, []toolCall, error) {
+	call, err := s.censor.ChatRaw(ctx, next.censorMsgs, toolsRaw, 0.3)
+	cc := CensorCall{
+		Stage:    "orchestrate",
+		Request:  truncate(call.Request, traceFieldLimit),
+		Response: truncate(call.Response, traceFieldLimit),
+		Thinking: truncate(call.Thinking, traceFieldLimit),
+	}
+	trace.CensorRequest = cc.Request
+	trace.CensorResponse = cc.Response
+	trace.CensorThinking = cc.Thinking
+	if err != nil {
+		cc.Error = err.Error()
+		trace.CensorCalls = append(trace.CensorCalls, cc)
+		return "", nil, err
+	}
+
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(call.RawMessage, &msg); err != nil {
+		cc.Error = "parse censor message: " + err.Error()
+		trace.CensorCalls = append(trace.CensorCalls, cc)
+		return "", nil, err
+	}
+	if _, ok := msg["role"]; !ok {
+		msg["role"] = json.RawMessage(`"assistant"`)
+	}
+	normalized, _ := json.Marshal(msg)
+	next.censorMsgs = append(next.censorMsgs, normalized)
+
+	var tcs []toolCall
+	if rawTC, ok := msg["tool_calls"]; ok {
+		_ = json.Unmarshal(rawTC, &tcs)
+	}
+	if len(tcs) > 0 {
+		names := make([]string, 0, len(tcs))
+		for i := range tcs {
+			if tcs[i].ID == "" {
+				tcs[i].ID = fmt.Sprintf("censor_%s_%d", trace.ID, i)
+			}
+			if tcs[i].Type == "" {
+				tcs[i].Type = "function"
+			}
+			names = append(names, tcs[i].Function.Name)
+		}
+		cc.Output = "censor tool calls: " + strings.Join(names, ", ")
+		trace.CensorCalls = append(trace.CensorCalls, cc)
+		return "", tcs, nil
+	}
+
+	task := strings.TrimSpace(call.Text)
+	if task == "" {
+		err = fmt.Errorf("censor returned empty task")
+		cc.Error = err.Error()
+		trace.CensorCalls = append(trace.CensorCalls, cc)
+		return "", nil, err
+	}
+	cc.Output = truncate(task, traceFieldLimit)
+	trace.CensorCalls = append(trace.CensorCalls, cc)
+	trace.RewrittenUserText = truncate(task, traceFieldLimit)
+	return task, nil, nil
+}
+
+func fallbackTask(next *Session) string {
+	for i := len(next.censorMsgs) - 1; i >= 0; i-- {
+		var msg struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(next.censorMsgs[i], &msg) == nil && msg.Role == "user" {
+			if text := rawContentText(msg.Content); strings.TrimSpace(text) != "" {
+				return text
+			}
+		}
+	}
+	return next.lastTask
+}
+
+func pendingFromCalls(calls []toolCall) []PendingCall {
+	out := make([]PendingCall, 0, len(calls))
+	for _, tc := range calls {
+		out = append(out, PendingCall{
+			ID:            tc.ID,
+			Name:          tc.Function.Name,
+			Arguments:     tc.Function.Arguments,
+			RealArguments: tc.Function.Arguments,
+			FilePath:      extractPathFromArgs(tc.Function.Arguments),
+		})
+	}
+	return out
+}
+
+func toolCallID(raw json.RawMessage) string {
+	var msg struct {
+		ToolCallID string `json:"tool_call_id"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return ""
+	}
+	return msg.ToolCallID
+}
+
+func mustMarshal(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 func (s *Server) callFinal(ctx context.Context, shadow []json.RawMessage, req map[string]json.RawMessage, trace *Trace) (finalChatResp, int, []byte, error) {

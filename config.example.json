@@ -15,5 +15,9 @@
     "timeout_seconds": 60,
     "max_output_ratio": 3
   },
+  "tools": {
+    "final_allow": ["read", "edit", "write", "bash", "glob", "grep", "list", "patch", "apply_patch", "todowrite", "todoread"],
+    "final_deny": []
+  },
   "inspect_file": ""
 }

@@ -55,13 +55,38 @@ func (r Rewrite) MaxRatio() float64 {
 	return r.MaxOutputRatio
 }
 
+// DefaultFinalTools is the allowlist of tools offered to the final model when
+// tools.final_allow is not configured. Skills, MCP, screenshot and clipboard
+// style tools stay censor-only by default.
+var DefaultFinalTools = []string{
+	"read", "edit", "write", "bash", "glob", "grep", "list",
+	"patch", "apply_patch", "todowrite", "todoread",
+}
+
+// ToolsConfig controls which harness tools are exposed to the final model.
+// The censor model always sees every tool. Patterns are case-insensitive
+// globs (path.Match syntax).
+type ToolsConfig struct {
+	FinalAllow []string `json:"final_allow,omitempty"`
+	FinalDeny  []string `json:"final_deny,omitempty"`
+}
+
+// AllowList returns the effective allowlist for the final model.
+func (t ToolsConfig) AllowList() []string {
+	if len(t.FinalAllow) > 0 {
+		return t.FinalAllow
+	}
+	return DefaultFinalTools
+}
+
 // Config is the tunnel configuration file shape.
 type Config struct {
-	Listen      string   `json:"listen"`
-	Censor      Endpoint `json:"censor"`
-	Final       Endpoint `json:"final"`
-	Rewrite     Rewrite  `json:"rewrite"`
-	InspectFile string   `json:"inspect_file,omitempty"`
+	Listen      string      `json:"listen"`
+	Censor      Endpoint    `json:"censor"`
+	Final       Endpoint    `json:"final"`
+	Rewrite     Rewrite     `json:"rewrite"`
+	Tools       ToolsConfig `json:"tools"`
+	InspectFile string      `json:"inspect_file,omitempty"`
 }
 
 // Load reads and validates a JSON config file, applying defaults.

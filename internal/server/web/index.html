@@ -170,6 +170,7 @@ function renderDetail(t) {
   card('final model', t.model);
   card('censor', t.censor_enabled ? (t.censor_model || 'enabled') : 'disabled');
   if (t.session_key) card('session', t.session_key);
+  if ((t.hidden_tools || []).length) card('hidden from final', t.hidden_tools.join(', '));
   if (t.fallback) card('fallback', 'yes (original text sent)');
   root.appendChild(cards);
   if (t.error) addPre(root, 'error', t.error);

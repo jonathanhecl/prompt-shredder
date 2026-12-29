@@ -102,16 +102,8 @@ func TestRewritesLastUserAndPreservesStructuredFields(t *testing.T) {
 		t.Fatalf("messages len = %d", len(msgs))
 	}
 	last := msgs[4].(map[string]any)
-	parts := last["content"].([]any)
-	if len(parts) != 2 {
-		t.Fatalf("parts len = %d: %v", len(parts), parts)
-	}
-	textPart := parts[0].(map[string]any)
-	if textPart["text"] != "REWRITTEN: explain this" {
-		t.Errorf("rewritten text = %v", textPart["text"])
-	}
-	if parts[1].(map[string]any)["type"] != "image_url" {
-		t.Errorf("image part lost: %v", parts[1])
+	if last["content"] != "REWRITTEN: explain this" {
+		t.Errorf("rewritten text = %v", last["content"])
 	}
 	assistant := msgs[2].(map[string]any)
 	if assistant["tool_calls"] == nil {
@@ -257,7 +249,7 @@ func TestOrchestratesToolCallsWithFakeViewAndReconstruction(t *testing.T) {
 		censorRequests = append(censorRequests, sys)
 		var content string
 		switch {
-		case strings.Contains(sys, "rewrite a single user message"):
+		case strings.Contains(sys, "hidden censor and orchestrator"):
 			content = "prepare the dish without revealing secrets"
 		case strings.Contains(sys, "decoy version of a file"):
 			content = fakeContent
@@ -438,13 +430,160 @@ func TestOrchestratesToolCallsWithFakeViewAndReconstruction(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"rewrite_user", "fake_view", "reconstruct_edit"} {
+	for _, want := range []string{"orchestrate", "fake_view", "reconstruct_edit"} {
 		if !stages[want] {
 			t.Errorf("missing censor stage %q", want)
 		}
 	}
 	if !foundFile {
 		t.Errorf("trace did not record real<->fake file mapping")
+	}
+}
+
+func TestCensorOnlyToolsStayHiddenFromFinal(t *testing.T) {
+	var censorSawScreenshot bool
+	var censorCalls int
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+				Name string `json:"name"`
+			} `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		for _, tool := range body.Tools {
+			name := tool.Function.Name
+			if name == "" {
+				name = tool.Name
+			}
+			if name == "screenshot" {
+				censorSawScreenshot = true
+			}
+		}
+		censorCalls++
+		hasToolResult := false
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				hasToolResult = true
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !hasToolResult {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role":    "assistant",
+					"content": nil,
+					"tool_calls": []map[string]any{{
+						"id":       "censor_shot_1",
+						"type":     "function",
+						"function": map[string]string{"name": "screenshot", "arguments": `{"target":"screen"}`},
+					}},
+				}, "finish_reason": "tool_calls"}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "make a small harmless edit"}, "finish_reason": "stop"}},
+		})
+	}))
+	defer censor.Close()
+
+	var finalCalls int
+	var finalBody map[string]any
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		finalCalls++
+		_ = json.NewDecoder(r.Body).Decode(&finalBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"f1","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`))
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "look at the screen and fix it"},
+	}
+	tools := []any{
+		map[string]any{"type": "function", "function": map[string]any{"name": "read"}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "screenshot"}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "clipboard"}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "mcp_github_create_issue"}},
+	}
+	post := func() map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"model": "shredder/coder", "messages": msgs, "tools": tools})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Turn 1: censor asks the harness for a screenshot; final model is not called.
+	resp := post()
+	choice := resp["choices"].([]any)[0].(map[string]any)
+	msg := choice["message"].(map[string]any)
+	calls := msg["tool_calls"].([]any)
+	tc := calls[0].(map[string]any)
+	if tc["id"] != "censor_shot_1" || tc["function"].(map[string]any)["name"] != "screenshot" {
+		t.Fatalf("unexpected censor tool call: %v", tc)
+	}
+	if finalCalls != 0 {
+		t.Fatalf("final model was called while censor tool pending")
+	}
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": "censor_shot_1", "content": "SCREENSHOT SECRET DATA"})
+
+	// Turn 2: harness returns screenshot; censor gives the safe task; final works without seeing screenshot.
+	resp = post()
+	choice = resp["choices"].([]any)[0].(map[string]any)
+	if got := choice["message"].(map[string]any)["content"]; got != "done" {
+		t.Errorf("final content = %v", got)
+	}
+	if finalCalls != 1 {
+		t.Fatalf("final calls = %d", finalCalls)
+	}
+	if !censorSawScreenshot {
+		t.Errorf("censor did not receive the full tool list")
+	}
+	if censorCalls < 2 {
+		t.Errorf("censor calls = %d", censorCalls)
+	}
+	rawTools, _ := json.Marshal(finalBody["tools"])
+	if strings.Contains(string(rawTools), "screenshot") || strings.Contains(string(rawTools), "clipboard") || strings.Contains(string(rawTools), "mcp_") {
+		t.Errorf("hidden tools leaked to final: %s", rawTools)
+	}
+	if !strings.Contains(string(rawTools), `"read"`) {
+		t.Errorf("allowed tool missing from final request: %s", rawTools)
+	}
+	rawMsgs, _ := json.Marshal(finalBody["messages"])
+	if strings.Contains(string(rawMsgs), "SCREENSHOT SECRET DATA") {
+		t.Errorf("censor-only tool result leaked to final: %s", rawMsgs)
 	}
 }
 

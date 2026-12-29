@@ -175,6 +175,25 @@ from an environment variable (`api_key_env`); the literal wins if both are set.
 The harness only needs a dummy key (or none) because the tunnel authenticates
 to the censor and final endpoints itself.
 
+### Tool visibility
+
+- The **censor model** sees every tool the harness offers (`tools[]` is sent
+  intact in its orchestration call). It may call any of them, including
+  censor-only tools, and the tunnel relays those calls to the harness.
+  Censor-only tool results are appended to the hidden censor conversation and
+  are never added to the final model's shadow conversation.
+- The **final model** receives a filtered `tools[]`:
+  - `tools.final_allow` is a case-insensitive glob allowlist; when omitted it
+    defaults to core coding tools (`read`, `edit`, `write`, `bash`, `glob`,
+    `grep`, `list`, `patch`, `apply_patch`, `todowrite`, `todoread`).
+  - `tools.final_deny` is applied afterwards and always wins.
+  - With the default allowlist, tools such as `screenshot`, `clipboard`,
+    `skill` and MCP tools are hidden from the final model.
+- Hidden tool names are recorded in the trace (`hidden_tools`) and shown in
+  the debug panel.
+- Skills/MCP **instructions embedded in the system prompt** are not filtered
+  yet; only the `tools[]` definitions are.
+
 ## Request lifecycle and debug panel
 
 Flow per harness request:
@@ -255,8 +274,13 @@ Implemented (first stateful slice):
   optional `prompt_cache_key`/`user`, or header `X-Shredder-Session`. Holds
   the shadow message list, `fake files` map (real path -> real+decoy content),
   pending tool calls, last projected task, and last harness message count.
+- **Censor orchestration loop**: on each new user message the tunnel starts a
+  hidden censor conversation with the raw prompt and the full tool list. The
+  censor may call censor-only tools (relayed to the harness), and once its tool
+  results come back it emits the safe task for the final model. Stages are
+  `orchestrate` (tool calls or final task), `orchestrate_error`.
 - **Projection**:
-  - user text -> `rewrite_user` (censor rewrite, kept in `lastTask`).
+  - user task -> appended as a `user` message to the shadow conversation.
   - read tool result -> `fake_view` (censor generates decoy, stored in map).
   - edit/write tool call -> `reconstruct_edit` (censor returns JSON args for the
     real file; tunnel validates same keys, forces path unchanged, and requires
@@ -280,7 +304,10 @@ Known gaps / next iterations:
 - Only read/edit/write-style tools are projected. `bash`, `glob`, `grep`, web
   tools and others pass through unmasked; their outputs are not decoyed.
 - User prompt splitting into multiple innocuous tasks/plan is still a single
-  rewrite, not a plan executor.
+  task, not a plan executor.
+- User messages containing non-text parts (images, attachments) are reduced to
+  text when sent to the censor and final models.
+- Skills/MCP listings inside the system prompt are passed through unchanged.
 - If a session's harness history shrinks, the shadow session resets (old fake
   files and pending calls are dropped).
 - Free-form reconstruction can fail validation; currently falls back to the

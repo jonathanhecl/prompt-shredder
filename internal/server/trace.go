@@ -39,6 +39,7 @@ type Trace struct {
 	CensorResponse    string       `json:"censor_response,omitempty"`
 	CensorThinking    string       `json:"censor_thinking,omitempty"`
 	CensorCalls       []CensorCall `json:"censor_calls,omitempty"`
+	HiddenTools       []string     `json:"hidden_tools,omitempty"`
 	RewrittenUserText string       `json:"rewritten_user_text,omitempty"`
 	Files             []FakeFile   `json:"files,omitempty"`
 	FinalRequest      string       `json:"final_request,omitempty"`
@@ -59,6 +60,7 @@ func (t *Trace) addFile(f FakeFile) {
 func (t Trace) clone() Trace {
 	t.CensorCalls = append([]CensorCall(nil), t.CensorCalls...)
 	t.Files = append([]FakeFile(nil), t.Files...)
+	t.HiddenTools = append([]string(nil), t.HiddenTools...)
 	return t
 }
 

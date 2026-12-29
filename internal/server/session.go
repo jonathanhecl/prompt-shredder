@@ -33,6 +33,8 @@ type Session struct {
 	shadow         []json.RawMessage
 	files          map[string]*FakeFile
 	pending        []PendingCall
+	censorMsgs     []json.RawMessage
+	censorPending  []PendingCall
 	lastHarnessLen int
 	lastTask       string
 	updated        time.Time
@@ -48,6 +50,8 @@ func (s *Session) snapshot() *Session {
 		shadow:         append([]json.RawMessage(nil), s.shadow...),
 		files:          make(map[string]*FakeFile, len(s.files)),
 		pending:        append([]PendingCall(nil), s.pending...),
+		censorMsgs:     append([]json.RawMessage(nil), s.censorMsgs...),
+		censorPending:  append([]PendingCall(nil), s.censorPending...),
 		lastHarnessLen: s.lastHarnessLen,
 		lastTask:       s.lastTask,
 		updated:        s.updated,
@@ -63,9 +67,30 @@ func (s *Session) commit(next *Session) {
 	s.shadow = next.shadow
 	s.files = next.files
 	s.pending = next.pending
+	s.censorMsgs = next.censorMsgs
+	s.censorPending = next.censorPending
 	s.lastHarnessLen = next.lastHarnessLen
 	s.lastTask = next.lastTask
 	s.updated = time.Now()
+}
+
+func (s *Session) findCensorPending(id string) *PendingCall {
+	for i := range s.censorPending {
+		if s.censorPending[i].ID == id {
+			return &s.censorPending[i]
+		}
+	}
+	return nil
+}
+
+func (s *Session) removeCensorPending(id string) {
+	out := s.censorPending[:0]
+	for _, p := range s.censorPending {
+		if p.ID != id {
+			out = append(out, p)
+		}
+	}
+	s.censorPending = out
 }
 
 func (s *Session) findPending(id string) *PendingCall {

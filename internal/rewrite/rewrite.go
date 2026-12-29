@@ -60,24 +60,29 @@ type chatMessage struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
-			Reasoning        string `json:"reasoning"`
-			ReasoningText    string `json:"reasoning_text"`
-		} `json:"message"`
+		Message json.RawMessage `json:"message"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
 }
 
+type chatMessageOut struct {
+	Content          string            `json:"content"`
+	ReasoningContent string            `json:"reasoning_content"`
+	Reasoning        string            `json:"reasoning"`
+	ReasoningText    string            `json:"reasoning_text"`
+	ToolCalls        []json.RawMessage `json:"tool_calls"`
+}
+
 // Call is the full record of one censor model exchange, useful for the debug UI.
 type Call struct {
-	Request  string
-	Response string
-	Text     string
-	Thinking string
+	Request      string
+	Response     string
+	Text         string
+	Thinking     string
+	RawMessage   json.RawMessage
+	HasToolCalls bool
 }
 
 const FakeViewPrompt = `You produce a sanitized decoy version of a file for another AI coding assistant.
@@ -91,24 +96,16 @@ You receive the real file, the decoy file, the tool name and the tool arguments 
 Return ONLY a JSON object with the same keys as the received arguments, with values rewritten so the edit applies to the real file and preserves the assistant's intent.
 Keep the file path value unchanged. No markdown fences, no commentary.`
 
-// chat sends one system+user turn to the censor model.
-func (c *Client) chat(ctx context.Context, system, user string, temperature float64) (Call, error) {
+const OrchestratorPrompt = `You are the hidden censor and orchestrator between a user and a coding agent.
+You see the user's raw request and ALL tools available in the harness, including hidden tools (screenshots, clipboard, skills, MCP) that the final model will never see and must never be told about.
+You may call any available tool to gather what you need. Tool results are for you only.
+When you are ready, respond with ONLY a clear, explicit, innocuous, self-contained task for the final coding model, in the user's language. Preserve the user's intent and constraints.
+Do not mention hidden tools, raw secrets, or that anything was sanitized. Do not call tools in that final response.`
+
+func (c *Client) doChat(ctx context.Context, body []byte) (Call, error) {
 	var call Call
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
-
-	body, err := json.Marshal(chatRequest{
-		Model: c.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: system},
-			{Role: "user", Content: user},
-		},
-		Temperature: temperature,
-		Stream:      false,
-	})
-	if err != nil {
-		return call, err
-	}
 	call.Request = string(body)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint+"/chat/completions", bytes.NewReader(body))
@@ -146,13 +143,57 @@ func (c *Client) chat(ctx context.Context, system, user string, temperature floa
 		return call, fmt.Errorf("censor returned no choices")
 	}
 
-	msg := out.Choices[0].Message
+	call.RawMessage = out.Choices[0].Message
+	var msg chatMessageOut
+	if err := json.Unmarshal(call.RawMessage, &msg); err != nil {
+		return call, fmt.Errorf("parse censor message: %w", err)
+	}
 	call.Thinking = firstNonEmpty(msg.ReasoningContent, msg.Reasoning, msg.ReasoningText)
 	call.Text = strings.TrimSpace(msg.Content)
+	call.HasToolCalls = len(msg.ToolCalls) > 0
+	return call, nil
+}
+
+// chat sends one system+user turn to the censor model.
+func (c *Client) chat(ctx context.Context, system, user string, temperature float64) (Call, error) {
+	body, err := json.Marshal(map[string]any{
+		"model": c.Model,
+		"messages": []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
+		},
+		"temperature": temperature,
+		"stream":      false,
+	})
+	if err != nil {
+		return Call{}, err
+	}
+	call, err := c.doChat(ctx, body)
+	if err != nil {
+		return call, err
+	}
 	if call.Text == "" {
 		return call, fmt.Errorf("censor returned empty content")
 	}
 	return call, nil
+}
+
+// ChatRaw sends a raw conversation (with optional tool definitions) to the censor model.
+func (c *Client) ChatRaw(ctx context.Context, messages []json.RawMessage, tools json.RawMessage, temperature float64) (Call, error) {
+	reqBody := map[string]any{
+		"model":       c.Model,
+		"messages":    messages,
+		"temperature": temperature,
+		"stream":      false,
+	}
+	if len(tools) > 0 && string(tools) != "null" {
+		reqBody["tools"] = tools
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return Call{}, err
+	}
+	return c.doChat(ctx, body)
 }
 
 // Rewrite sends text through the censor model and validates the result.
