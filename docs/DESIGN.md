@@ -220,6 +220,20 @@ real<->decoy file mappings, the final request/response, and the response
 delivered to the harness. API: `GET /api/traces`, `GET /api/traces/{id}`,
 `DELETE /api/traces`.
 
+## Ollama compatibility
+
+Clients that speak the native Ollama API can point at the tunnel directly.
+The tunnel exposes one model named `<final.model> (shredder)` and implements:
+
+- `GET /api/tags`: single Ollama-style model entry (name/model include the
+  `(shredder)` suffix).
+- `POST /api/show`: capabilities `completion` and `tools`.
+- `POST /api/chat`: converts Ollama messages/tools/options to the internal
+  OpenAI-compatible request and returns Ollama JSON or NDJSON streaming.
+- `GET /api/version`, `GET /api/ps`.
+- `GET /v1/models` (and `/models`): single OpenAI-style model with the same
+  name instead of proxying the final provider's catalog.
+
 ## Orchestrated shadow session
 
 Decision: the censor model generates a **free-form decoy file view** (no

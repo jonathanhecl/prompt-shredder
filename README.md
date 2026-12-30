@@ -8,7 +8,9 @@ with the final model so it never sees the real prompt or real files.
 
 Status: stateful OpenAI-compatible MVP with hidden censor orchestration,
 censor RAM memory + multi-task plan, read/edit/bash/grep projection, tool
-visibility filtering, shadow sessions and debug web panel.
+visibility filtering, shadow sessions and debug web panel. Also exposes native
+Ollama endpoints (`/api/tags`, `/api/show`, `/api/chat`) for Ollama-style
+clients, advertising one model named `<final.model> (shredder)`.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 

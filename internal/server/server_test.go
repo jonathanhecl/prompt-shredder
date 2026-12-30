@@ -1096,6 +1096,137 @@ func TestCensorMemoryToolsStayHidden(t *testing.T) {
 	}
 }
 
+func TestOllamaCompatibilityEndpoints(t *testing.T) {
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := ""
+		if len(body.Messages) > 0 {
+			sys = body.Messages[0].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		content := "safe task"
+		if strings.Contains(sys, "translate the final answer") {
+			content = "hello real"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer censor.Close()
+
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"f","choices":[{"message":{"role":"assistant","content":"hello decoy"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}}`))
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	wantName := "final-model (shredder)"
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tags status = %d", rec.Code)
+	}
+	var tags struct {
+		Models []struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tags); err != nil {
+		t.Fatal(err)
+	}
+	if len(tags.Models) != 1 || tags.Models[0].Name != wantName || tags.Models[0].Model != wantName {
+		t.Fatalf("tags = %+v", tags)
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	var openaiModels struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &openaiModels); err != nil {
+		t.Fatal(err)
+	}
+	if len(openaiModels.Data) != 1 || openaiModels.Data[0].ID != wantName {
+		t.Fatalf("openai models = %+v", openaiModels)
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/show", strings.NewReader(`{"model":"x"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tools"`) {
+		t.Fatalf("show status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Non-stream chat.
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"x","stream":false,"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var chatResp struct {
+		Model   string `json:"model"`
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+		Done      bool `json:"done"`
+		EvalCount int  `json:"eval_count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chatResp); err != nil {
+		t.Fatal(err)
+	}
+	if chatResp.Model != wantName || chatResp.Message.Content != "hello real" || !chatResp.Done || chatResp.EvalCount != 4 {
+		t.Fatalf("chat response = %+v", chatResp)
+	}
+
+	// Streaming chat: NDJSON lines ending with done=true.
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"x","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/x-ndjson" {
+		t.Fatalf("stream chat status = %d ct = %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("stream lines = %q", rec.Body.String())
+	}
+	var last struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+		Done bool `json:"done"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+		t.Fatal(err)
+	}
+	if !last.Done {
+		t.Fatalf("last stream line not done: %s", lines[len(lines)-1])
+	}
+	if !strings.Contains(rec.Body.String(), "hello real") {
+		t.Fatalf("stream missing content: %s", rec.Body.String())
+	}
+}
+
 func TestStreamsResponseThrough(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
