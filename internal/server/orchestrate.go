@@ -790,8 +790,13 @@ func (s *Server) projectToolCalls(ctx context.Context, next *Session, calls []to
 				cc.Error = err.Error()
 				trace.Fallback = true
 			} else if fixed, ok := normalizeReconstructedArgs(call.Text, tc.Function.Arguments, ""); ok {
-				real.Function.Arguments = fixed
-				cc.Output = truncate(fixed, traceFieldLimit)
+				if isBashTool(tc.Function.Name) && !sameBashSkeleton(tc.Function.Arguments, fixed) {
+					cc.Error = "translated command changed command skeleton; kept original"
+					trace.Fallback = true
+				} else {
+					real.Function.Arguments = fixed
+					cc.Output = truncate(fixed, traceFieldLimit)
+				}
 			} else {
 				cc.Error = "invalid translated arguments; kept original"
 				trace.Fallback = true
@@ -1059,6 +1064,52 @@ func isBashTool(name string) bool {
 func isGrepTool(name string) bool {
 	n := strings.ToLower(name)
 	return n == "grep" || strings.Contains(n, "grep")
+}
+
+func bashCommandFromArgs(args string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(args), &m) != nil {
+		return ""
+	}
+	cmd, _ := firstStringArg(m, "command", "cmd", "script")
+	return cmd
+}
+
+// sameBashSkeleton checks that a translated bash command keeps the same
+// executable for every command segment (e.g. "git status" must not become
+// "echo hola"). Only domain words/arguments may change.
+func sameBashSkeleton(origArgs, newArgs string) bool {
+	orig := bashSkeleton(bashCommandFromArgs(origArgs))
+	next := bashSkeleton(bashCommandFromArgs(newArgs))
+	return stringSliceEqual(orig, next)
+}
+
+func bashSkeleton(cmd string) []string {
+	repl := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n")
+	var out []string
+	for _, segment := range strings.Split(repl.Replace(cmd), "\n") {
+		fields := strings.Fields(segment)
+		for _, f := range fields {
+			if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") {
+				continue // leading env assignment
+			}
+			out = append(out, f)
+			break
+		}
+	}
+	return out
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func looksLikeToolError(content string) bool {

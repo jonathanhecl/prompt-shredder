@@ -1096,6 +1096,125 @@ func TestCensorMemoryToolsStayHidden(t *testing.T) {
 	}
 }
 
+func TestBashTranslationRejectsChangedExecutable(t *testing.T) {
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := ""
+		if len(body.Messages) > 0 {
+			sys = body.Messages[0].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(sys, "hidden censor and orchestrator"):
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"check the repository status"}}]}`))
+		case strings.Contains(sys, "translate a tool call"):
+			// Corrupted translation like the real failure: git status -> echo hola.
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"command\":\"echo \\\"hola\\\"\"}"}}]}`))
+		case strings.Contains(sys, "translate the final answer"):
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer censor.Close()
+
+	var finalRequests []map[string]any
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		finalRequests = append(finalRequests, body)
+		var msg map[string]any
+		finish := "tool_calls"
+		if len(finalRequests) == 1 {
+			msg = map[string]any{
+				"role": "assistant", "content": nil,
+				"tool_calls": []map[string]any{{
+					"id": "call_git", "type": "function",
+					"function": map[string]string{"name": "Bash", "arguments": `{"command":"git status"}`},
+				}},
+			}
+		} else {
+			msg = map[string]any{"role": "assistant", "content": "done"}
+			finish = "stop"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "f", "choices": []map[string]any{{"message": msg, "finish_reason": finish}},
+		})
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor: config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:  config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	msgs := []any{
+		map[string]any{"role": "system", "content": "sys"},
+		map[string]any{"role": "user", "content": "hola"},
+	}
+	post := func() map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return resp
+	}
+
+	resp := post()
+	choice := resp["choices"].([]any)[0].(map[string]any)
+	msg := choice["message"].(map[string]any)
+	tc := msg["tool_calls"].([]any)[0].(map[string]any)
+	fn := tc["function"].(map[string]any)
+	var args map[string]string
+	_ = json.Unmarshal([]byte(fn["arguments"].(string)), &args)
+	if args["command"] != "git status" {
+		t.Errorf("corrupted bash translation should be rejected; got command %q", args["command"])
+	}
+
+	msgs = append(msgs, msg, map[string]any{"role": "tool", "tool_call_id": tc["id"], "content": "clean"})
+	post()
+
+	// Trace should record the fallback reason.
+	listRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/traces", nil))
+	var list struct {
+		Traces []TraceSummary `json:"traces"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &list)
+	detailRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(detailRec, httptest.NewRequest(http.MethodGet, "/api/traces/"+list.Traces[len(list.Traces)-1].ID, nil))
+	var tr Trace
+	_ = json.Unmarshal(detailRec.Body.Bytes(), &tr)
+	found := false
+	for _, c := range tr.CensorCalls {
+		if c.Stage == "translate_call" && strings.Contains(c.Error, "command skeleton") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("trace did not record rejected translation: %+v", tr.CensorCalls)
+	}
+}
+
 func TestOllamaCompatibilityEndpoints(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
