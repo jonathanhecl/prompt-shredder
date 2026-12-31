@@ -81,12 +81,13 @@ func (t ToolsConfig) AllowList() []string {
 
 // Config is the tunnel configuration file shape.
 type Config struct {
-	Listen      string      `json:"listen"`
-	Censor      Endpoint    `json:"censor"`
-	Final       Endpoint    `json:"final"`
-	Rewrite     Rewrite     `json:"rewrite"`
-	Tools       ToolsConfig `json:"tools"`
-	InspectFile string      `json:"inspect_file,omitempty"`
+	Listen         string      `json:"listen"`
+	Censor         Endpoint    `json:"censor"`
+	Final          Endpoint    `json:"final"`
+	Rewrite        Rewrite     `json:"rewrite"`
+	Tools          ToolsConfig `json:"tools"`
+	CensoredTopics []string    `json:"censored_topics,omitempty"`
+	InspectFile    string      `json:"inspect_file,omitempty"`
 }
 
 // Load reads and validates a JSON config file, applying defaults.

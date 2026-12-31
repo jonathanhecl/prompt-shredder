@@ -56,6 +56,7 @@ func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	}
 	if cfg.Rewrite.IsEnabled() {
 		s.censor = rewrite.New(cfg.Censor.Endpoint, cfg.Censor.Model, cfg.Censor.Key(), cfg.Rewrite.Timeout(), cfg.Rewrite.MaxRatio())
+		s.censor.Topics = cfg.CensoredTopics
 	}
 	if cfg.InspectFile != "" {
 		f, err := os.OpenFile(cfg.InspectFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

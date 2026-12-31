@@ -353,7 +353,7 @@ func (s *Server) startCensorTurn(next *Session, userRaw json.RawMessage, trace *
 		}
 	}
 	trace.OriginalUserText = truncate(text, traceFieldLimit)
-	sys := mustMarshal(map[string]string{"role": "system", "content": rewrite.OrchestratorPrompt})
+	sys := mustMarshal(map[string]string{"role": "system", "content": rewrite.OrchestratorSystemPrompt(s.cfg.CensoredTopics)})
 	usr := mustMarshal(map[string]any{"role": "user", "content": text})
 	next.censorMsgs = []json.RawMessage{sys, usr}
 	next.censorPending = nil

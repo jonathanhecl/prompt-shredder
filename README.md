@@ -14,6 +14,10 @@ clients, advertising one model named `<final.model> (shredder)`.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 
+Tip: set `"censored_topics": ["cryptography", "cybersecurity"]` in `config.json`
+to make the censor model pay extra attention to topics the final provider tends
+to refuse or censor.
+
 ## Disclaimer
 
 This is a proof of concept created for educational purposes. The author is not

@@ -19,5 +19,6 @@
     "final_allow": ["read", "edit", "write", "bash", "glob", "grep", "list", "patch", "apply_patch", "todowrite", "todoread"],
     "final_deny": []
   },
+  "censored_topics": ["cryptography", "cybersecurity"],
   "inspect_file": ""
 }

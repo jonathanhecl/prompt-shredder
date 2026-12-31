@@ -175,6 +175,15 @@ from an environment variable (`api_key_env`); the literal wins if both are set.
 The harness only needs a dummy key (or none) because the tunnel authenticates
 to the censor and final endpoints itself.
 
+### Censored topics
+
+`censored_topics` is an optional string array in the config (for example
+`["criptografía", "ciberseguridad"]`). When present, the tunnel appends an
+"Extra attention" directive to every censor-model prompt (orchestrator, rewrite,
+fake view, edit reconstruction, tool-call translation, result projection and
+answer translation), telling the censor to mask, reframe or replace those
+topics in the decoy domain and cover them in the glossary/translations.
+
 ### Tool visibility
 
 - The **censor model** sees every tool the harness offers (`tools[]` is sent

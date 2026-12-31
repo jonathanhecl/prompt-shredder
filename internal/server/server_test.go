@@ -1215,6 +1215,59 @@ func TestBashTranslationRejectsChangedExecutable(t *testing.T) {
 	}
 }
 
+func TestCensoredTopicsInjectedInCensorPrompts(t *testing.T) {
+	var censorSystemPrompts []string
+	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 {
+			censorSystemPrompts = append(censorSystemPrompts, body.Messages[0].Content)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+	}))
+	defer censor.Close()
+
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"f","choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
+	}))
+	defer final.Close()
+
+	cfg := config.Config{
+		Censor:         config.Endpoint{Endpoint: censor.URL + "/v1", Model: "censor-model"},
+		Final:          config.Endpoint{Endpoint: final.URL + "/v1", Model: "final-model"},
+		CensoredTopics: []string{"cryptography", "cybersecurity"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	payload := `{"model":"m","messages":[{"role":"user","content":"encrypt something"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if len(censorSystemPrompts) < 2 {
+		t.Fatalf("censor calls = %d", len(censorSystemPrompts))
+	}
+	for i, sys := range censorSystemPrompts {
+		if !strings.Contains(sys, "Extra attention") || !strings.Contains(sys, "cryptography") || !strings.Contains(sys, "cybersecurity") {
+			t.Errorf("censor prompt %d missing censored topics directive: %s", i, sys)
+		}
+	}
+}
+
 func TestOllamaCompatibilityEndpoints(t *testing.T) {
 	censor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
