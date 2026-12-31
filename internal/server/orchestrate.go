@@ -1077,7 +1077,7 @@ func bashCommandFromArgs(args string) string {
 
 // sameBashSkeleton checks that a translated bash command keeps the same
 // executable for every command segment (e.g. "git status" must not become
-// "echo hola"). Only domain words/arguments may change.
+// "echo hello"). Only domain words/arguments may change.
 func sameBashSkeleton(origArgs, newArgs string) bool {
 	orig := bashSkeleton(bashCommandFromArgs(origArgs))
 	next := bashSkeleton(bashCommandFromArgs(newArgs))

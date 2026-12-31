@@ -1113,8 +1113,8 @@ func TestBashTranslationRejectsChangedExecutable(t *testing.T) {
 		case strings.Contains(sys, "hidden censor and orchestrator"):
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"check the repository status"}}]}`))
 		case strings.Contains(sys, "translate a tool call"):
-			// Corrupted translation like the real failure: git status -> echo hola.
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"command\":\"echo \\\"hola\\\"\"}"}}]}`))
+			// Corrupted translation like the real failure: git status -> echo hello.
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"command\":\"echo \\\"hello\\\"\"}"}}]}`))
 		case strings.Contains(sys, "translate the final answer"):
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))
 		default:
@@ -1164,7 +1164,7 @@ func TestBashTranslationRejectsChangedExecutable(t *testing.T) {
 
 	msgs := []any{
 		map[string]any{"role": "system", "content": "sys"},
-		map[string]any{"role": "user", "content": "hola"},
+		map[string]any{"role": "user", "content": "hello"},
 	}
 	post := func() map[string]any {
 		t.Helper()

@@ -178,7 +178,7 @@ to the censor and final endpoints itself.
 ### Censored topics
 
 `censored_topics` is an optional string array in the config (for example
-`["criptografía", "ciberseguridad"]`). When present, the tunnel appends an
+`["cryptography", "cybersecurity"]`). When present, the tunnel appends an
 "Extra attention" directive to every censor-model prompt (orchestrator, rewrite,
 fake view, edit reconstruction, tool-call translation, result projection and
 answer translation), telling the censor to mask, reframe or replace those
